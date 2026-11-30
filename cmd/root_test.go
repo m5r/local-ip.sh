@@ -12,7 +12,7 @@ import (
 )
 
 // optionVariables are cleared for every test, so that what the shell running the tests exports cannot change their outcome.
-var optionVariables = []string{"XIP_ACME_DIRECTORY", "XIP_DOMAIN", "XIP_EMAIL", "XIP_STATE_DIR", "XIP_ZONE_FILE", "XIP_DNS_PORT", "XIP_HTTP_PORT", "XIP_HTTPS_PORT", "FLY_APP_NAME", "FLY_REGION"}
+var optionVariables = []string{"XIP_ACME_DIRECTORY", "XIP_DOMAIN", "XIP_EMAIL", "XIP_STATE_DIR", "XIP_ZONE_FILE", "XIP_DNS_PORT", "XIP_HTTP_PORT", "XIP_HTTPS_PORT", "XIP_STOP_HALLPASS", "FLY_APP_NAME", "FLY_REGION"}
 
 // setUp gives the test a fresh viper with the flags bound and the environment loaded, as Run does, and the command whose flags the test may set.
 func setUp(t *testing.T, environment map[string]string) *cobra.Command {
@@ -131,6 +131,13 @@ func checkPortRefused(t *testing.T, env, flag, value string) {
 	}
 	if !strings.Contains(err.Error(), env) || !strings.Contains(err.Error(), flag) || !strings.Contains(err.Error(), `"`+value+`"`) {
 		t.Errorf("the error %q does not name %s / %s and quote the value", err, flag, env)
+	}
+}
+
+func TestBoolOptionRefusesWhatParseBoolRefuses(t *testing.T) {
+	setUp(t, map[string]string{"XIP_STOP_HALLPASS": "yes"})
+	if value, err := boolOption("stop-hallpass"); err == nil {
+		t.Errorf("boolOption accepted \"yes\" as %v", value)
 	}
 }
 

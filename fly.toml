@@ -9,6 +9,8 @@ kill_timeout = "5s"
 XIP_DOMAIN = "local-ip.sh"
 XIP_EMAIL = "admin@local-ip.sh"
 XIP_ZONE_FILE = "/etc/local-ip.zone"
+# Fly.io's hallpass collects statistics on the machine's DNS traffic until the kernel kills it for lack of memory, and some of those kills take the machine down. Without it, fly ssh and fly ssh sftp do not work on the machine.
+XIP_STOP_HALLPASS = "true"
 
 [mounts]
 # The volume keeps the name it was created with, when lego managed the certificates.

@@ -36,6 +36,10 @@ var command = &cobra.Command{
 		if err != nil {
 			utils.Logger.Fatal().Err(err).Msg("Invalid configuration")
 		}
+		stopHallpass, err := boolOption("stop-hallpass")
+		if err != nil {
+			utils.Logger.Fatal().Err(err).Msg("Invalid configuration")
+		}
 		a, err := app.New(cfg)
 		if err != nil {
 			utils.Logger.Fatal().Err(err).Msg("Failed to start")
@@ -44,6 +48,9 @@ var command = &cobra.Command{
 		ctx, stop := shutdownContext()
 		defer stop()
 		onRenewSignal(ctx, utils.Logger, a.RenewCertificates)
+		if stopHallpass {
+			keepHallpassStopped(ctx, utils.Logger)
+		}
 
 		if err := a.Run(ctx); err != nil {
 			utils.Logger.Fatal().Err(err).Msg("Stopped")
@@ -110,6 +117,16 @@ func portOption(name string) (string, error) {
 	return strconv.FormatUint(port, 10), nil
 }
 
+// boolOption parses the effective text of a boolean option, from the flag or the environment alike, with strconv.ParseBool, so that a value such as "yes" is refused instead of read as false.
+func boolOption(name string) (bool, error) {
+	text := viper.GetString(name)
+	value, err := strconv.ParseBool(text)
+	if err != nil {
+		return false, invalidOption(name, text, err)
+	}
+	return value, nil
+}
+
 // invalidOption names the option in both of its spellings.
 func invalidOption(name, text string, err error) error {
 	return fmt.Errorf("invalid value %q for --%s / XIP_%s: %w", text, name, strings.ToUpper(strings.ReplaceAll(name, "-", "_")), err)
@@ -140,5 +157,6 @@ func defineFlags(cmd *cobra.Command) error {
 	flags.String("state-dir", "./state", "Directory for the ACME account and the certificates")
 	flags.String("acme-directory", certs.LetsEncryptProduction, "HTTPS URL of the ACME directory of the certificate authority")
 	flags.String("acme-profile", "", "ACME certificate profile to request (optional, the certificate authority chooses by default)")
+	flags.Bool("stop-hallpass", false, "Keep Fly.io's hallpass daemon, which serves fly ssh, from running on the machine (Linux only)")
 	return viper.BindPFlags(flags)
 }
