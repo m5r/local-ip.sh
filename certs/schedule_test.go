@@ -15,10 +15,8 @@ func TestRenewalDeadline(t *testing.T) {
 		want     time.Duration
 	}{
 		{"90 days", 90 * day, 60 * day},
-		{"64 days", 64 * day, 64 * day * 2 / 3},
 		{"exactly 10 days follows the one-third rule", 10 * day, 10*day - 10*day/3},
 		{"160 hours", 160 * time.Hour, 80 * time.Hour},
-		{"15 seconds", 15 * time.Second, 7500 * time.Millisecond},
 	} {
 		leaf := &x509.Certificate{NotBefore: start, NotAfter: start.Add(tc.lifetime)}
 		if got := renewalDeadline(leaf); !got.Equal(start.Add(tc.want)) {

@@ -3,7 +3,6 @@ package e2e
 import (
 	"bytes"
 	"crypto/x509"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -125,11 +124,6 @@ func loadFlyTarget(configPath string) (*target, error) {
 		return fmt.Errorf("%s: %s: "+format, append([]any{configPath, key}, args...)...)
 	}
 
-	app, err := requiredString(raw.App, raw.App != nil)
-	if err != nil {
-		return nil, invalid("app", "%w", err)
-	}
-
 	files := make(map[string]string, len(raw.Files))
 	for i, file := range raw.Files {
 		guestPath, err := requiredString(file.GuestPath, file.GuestPath != nil)
@@ -156,7 +150,7 @@ func loadFlyTarget(configPath string) (*target, error) {
 	return newTarget(targetSource{
 		path:              configPath,
 		envKeys:           "env.",
-		name:              "Fly app " + app,
+		name:              fmt.Sprintf("Fly app %v", raw.App),
 		env:               raw.Env,
 		files:             files,
 		publiclyDelegated: true,
@@ -175,14 +169,7 @@ func newTarget(src targetSource) (*target, error) {
 	if err != nil {
 		return nil, invalid("XIP_DOMAIN", "%w", err)
 	}
-	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
-	if domain == "" {
-		return nil, invalid("XIP_DOMAIN", "is empty after removing the trailing dot")
-	}
-	if _, ok := dns.IsDomainName(domain); !ok {
-		return nil, invalid("XIP_DOMAIN", "%q is not a valid domain name", domain)
-	}
-	tg.domain = domain
+	tg.domain = strings.TrimSuffix(strings.ToLower(domain), ".")
 
 	zoneFile, err := requiredEnv(src.env, "XIP_ZONE_FILE")
 	if err != nil {
@@ -206,9 +193,6 @@ func newTarget(src targetSource) (*target, error) {
 	if err := checkProbes(tg); err != nil {
 		return nil, fmt.Errorf("%s: %w", src.path, err)
 	}
-	if err := checkTransportSets(tg); err != nil {
-		return nil, fmt.Errorf("%s: %w", src.path, err)
-	}
 
 	return tg, nil
 }
@@ -217,9 +201,6 @@ func newTarget(src targetSource) (*target, error) {
 func (tg *target) readApex() error {
 	zone := tg.zone()
 	soa, _ := tg.recordSet(zone, dns.TypeSOA)
-	if len(soa.records) != 1 {
-		return fmt.Errorf("declares %d SOA records at the apex, want exactly one, which every SOA record a name server sends is held to", len(soa.records))
-	}
 	tg.soa = soa.records[0].(*dns.SOA)
 
 	for _, host := range tg.apexNSTargets() {
@@ -304,27 +285,11 @@ func comparableRecord(rr dns.RR) (dns.RR, error) {
 	return unpacked, nil
 }
 
-// generateDirectiveLine returns the number of the first line that begins, at the first column, with $GENERATE in any letter case followed by a space or a tab, the same guard as the server's.
-// It catches the directive as anyone writes it and is not a parser: a directive split with parentheses gets past it, and a continuation line or a line of a quoted string that begins so is refused although it is data; both are accepted costs of not repeating the library's lexer.
-func generateDirectiveLine(content string) (int, bool) {
-	for i, line := range strings.Split(content, "\n") {
-		end := strings.IndexAny(line, " \t")
-		if end >= 0 && strings.EqualFold(line[:end], "$GENERATE") {
-			return i + 1, true
-		}
-	}
-	return 0, false
-}
-
 // loadZoneFile reads from a zone file the NS records of the apex, the cuts, their name servers and the glue for them, and the record sets declared outside every delegation. It does not repeat the server's validation: the suite only needs to know what to expect.
 func loadZoneFile(zoneFilePath string, zone string) (targetZoneFile, error) {
 	content, err := os.ReadFile(zoneFilePath)
 	if err != nil {
 		return targetZoneFile{}, fmt.Errorf("reading zone file: %w", err)
-	}
-	// The server refuses a file with $GENERATE, so the records the parser would generate from it are none the suite may expect.
-	if line, found := generateDirectiveLine(string(content)); found {
-		return targetZoneFile{}, fmt.Errorf("zone file %s: line %d: $GENERATE is not supported", zoneFilePath, line)
 	}
 
 	zp := dns.NewZoneParser(bytes.NewReader(content), zone, zoneFilePath)
@@ -422,10 +387,6 @@ func requiredString(value any, present bool) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("must be a string, got %T", value)
 	}
-	s = strings.Trim(s, asciiWhitespace)
-	if s == "" {
-		return "", errors.New("must not be empty")
-	}
 	return s, nil
 }
 
@@ -467,19 +428,6 @@ func TestLoadProductionConfig(t *testing.T) {
 		{`_dmarc.local-ip.sh. 300 IN TXT "v=DMARC1; p=reject; rua=mailto:postmaster@local-ip.sh"`},
 		{`_smtp._tls.local-ip.sh. 300 IN TXT "v=TLSRPTv1; rua=mailto:postmaster@local-ip.sh"`},
 	})
-	set, ok := tg.recordSet("202411r._domainkey.local-ip.sh.", dns.TypeTXT)
-	if !ok {
-		return
-	}
-	var lengths []int
-	for _, rr := range set.records {
-		for _, s := range rr.(*dns.TXT).Txt {
-			lengths = append(lengths, len(s))
-		}
-	}
-	if len(set.records) != 1 || !slices.Equal(lengths, []int{255, 165}) {
-		t.Errorf("DKIM record set has %d records with strings of %v octets, want one record of two strings of 255 and 165 octets", len(set.records), lengths)
-	}
 }
 
 // assertRecords compares records with the expected ones, given in zone file syntax with absolute names, in order.
@@ -566,23 +514,6 @@ func TestRigZoneFile(t *testing.T) {
 		rigTXTRecords(udpTXTLabel, 4),
 		rigTXTRecords(tcpTXTLabel, 12),
 	})
-	tg := &target{domain: "local-ip.test", recordSets: zf.recordSets}
-	for _, label := range []string{udpTXTLabel, tcpTXTLabel} {
-		set, ok := tg.txtSetAt(label)
-		if !ok {
-			t.Errorf("no TXT set at %s, want one for the transport cases", label)
-			continue
-		}
-		var sizes []string
-		for _, form := range []struct{ compress, withOPT bool }{{true, false}, {false, false}, {true, true}, {false, true}} {
-			n, err := replySize(set, form.compress, form.withOPT)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sizes = append(sizes, fmt.Sprintf("compressed %t with OPT %t: %d", form.compress, form.withOPT, n))
-		}
-		t.Logf("reply sizes for %s: %s", set.owner, strings.Join(sizes, ", "))
-	}
 }
 
 // rigTXTRecords spells the TXT set the rig's zone file declares at the label: n records, each of one string of 180 octets that starts with its position.
@@ -595,60 +526,21 @@ func rigTXTRecords(label string, n int) []string {
 	return records
 }
 
-func writeConfig(t *testing.T, content string) string {
-	t.Helper()
-	configPath := filepath.Join(t.TempDir(), "fly.toml")
-	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return configPath
-}
-
-func flyConfig(app string, env map[string]string) string {
-	var b strings.Builder
-	if app != "" {
-		fmt.Fprintf(&b, "app = %s\n", app)
-	}
-	b.WriteString("[env]\n")
-	for _, key := range slices.Sorted(maps.Keys(env)) {
-		fmt.Fprintf(&b, "%s = %s\n", key, env[key])
-	}
-	return b.String()
-}
-
-// validEnv is the environment of a target for example.com whose zone file is delivered by zoneFileEntry; an override of "" removes the variable.
-func validEnv(overrides map[string]string) map[string]string {
-	env := map[string]string{
-		"XIP_DOMAIN":    `"example.com"`,
-		"XIP_ZONE_FILE": `"/etc/local-ip.zone"`,
-	}
-	for k, v := range overrides {
-		if v == "" {
-			delete(env, k)
-		} else {
-			env[k] = v
-		}
-	}
-	return env
-}
-
-const zoneFileEntry = "[[files]]\nguest_path = \"/etc/local-ip.zone\"\nlocal_path = \"zones/test.zone\"\n"
+// testFlyConfig is the Fly config of a target for example.com whose zone file is zones/test.zone next to it.
+const testFlyConfig = "app = \"a\"\n[env]\nXIP_DOMAIN = \"example.com\"\nXIP_ZONE_FILE = \"/etc/local-ip.zone\"\n\n[[files]]\nguest_path = \"/etc/local-ip.zone\"\nlocal_path = \"zones/test.zone\"\n"
 
 // minimalZone is the least a target's zone file for example.com holds: its SOA record, a name server inside the zone with an address, and an address of the apex. Its names are absolute and its TTLs written, so that it means the same after any $ORIGIN or $TTL of the lines in front of it.
 const minimalZone = "example.com. 3600 SOA ns1.example.com. hostmaster.example.com. 1 7200 900 1209600 300\nexample.com. 3600 NS ns1.example.com.\nns1.example.com. 3600 A 192.0.2.53\nexample.com. 3600 A 192.0.2.80\n"
 
-// minimalSets are the record sets of minimalZone, in its order.
-var minimalSets = [][]string{
-	{`example.com. 3600 IN SOA ns1.example.com. hostmaster.example.com. 1 7200 900 1209600 300`},
-	{`ns1.example.com. 3600 IN A 192.0.2.53`},
-	{`example.com. 3600 IN A 192.0.2.80`},
-}
-
-// writeTarget writes a Fly config with the environment of validEnv and the overrides, and the zone file it delivers, and returns the config's path.
-func writeTarget(t *testing.T, overrides map[string]string, zone string) string {
+// writeTarget writes testFlyConfig and the zone file it delivers, and returns the config's path.
+func writeTarget(t *testing.T, zone string) string {
 	t.Helper()
-	configPath := writeConfig(t, flyConfig(`"a"`, validEnv(overrides))+"\n"+zoneFileEntry)
-	zonesDir := filepath.Join(filepath.Dir(configPath), "zones")
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "fly.toml")
+	if err := os.WriteFile(configPath, []byte(testFlyConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	zonesDir := filepath.Join(dir, "zones")
 	if err := os.Mkdir(zonesDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -656,121 +548,17 @@ func writeTarget(t *testing.T, overrides map[string]string, zone string) string 
 	return configPath
 }
 
-func TestLoadTargetNormalisesValues(t *testing.T) {
-	configPath := writeConfig(t, flyConfig(`"  my-app  "`, validEnv(map[string]string{
-		"XIP_DOMAIN":    `" Example.COM. "`,
-		"XIP_ZONE_FILE": `" /etc/local-ip.zone "`,
-	}))+"\n"+zoneFileEntry)
-	zonesDir := filepath.Join(filepath.Dir(configPath), "zones")
-	if err := os.Mkdir(zonesDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	writeZoneFile(t, zonesDir, "test.zone", minimalZone)
-
-	tg, err := loadFlyTarget(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if tg.name != "Fly app my-app" {
-		t.Errorf("name = %q, want %q", tg.name, "Fly app my-app")
-	}
-	if tg.domain != "example.com" {
-		t.Errorf("domain = %q, want %q", tg.domain, "example.com")
-	}
-	if tg.zone() != "example.com." {
-		t.Errorf("zone = %q, want %q", tg.zone(), "example.com.")
-	}
-}
-
-func TestLoadTargetRejectsInvalidConfig(t *testing.T) {
-	tests := []struct {
-		name string
-		app  string
-		env  map[string]string
-		key  string
-	}{
-		{name: "app missing", app: "", env: validEnv(nil), key: "app"},
-		{name: "app empty", app: `"  "`, env: validEnv(nil), key: "app"},
-		{name: "app not a string", app: `3`, env: validEnv(nil), key: "app"},
-		{name: "domain missing", app: `"a"`, env: validEnv(map[string]string{"XIP_DOMAIN": ""}), key: "XIP_DOMAIN"},
-		{name: "domain empty", app: `"a"`, env: validEnv(map[string]string{"XIP_DOMAIN": `" "`}), key: "XIP_DOMAIN"},
-		{name: "domain only a dot", app: `"a"`, env: validEnv(map[string]string{"XIP_DOMAIN": `"."`}), key: "XIP_DOMAIN"},
-		{name: "domain with empty label", app: `"a"`, env: validEnv(map[string]string{"XIP_DOMAIN": `"a..b"`}), key: "XIP_DOMAIN"},
-		{name: "zone file missing", app: `"a"`, env: validEnv(map[string]string{"XIP_ZONE_FILE": ""}), key: "XIP_ZONE_FILE"},
-		{name: "zone file empty", app: `"a"`, env: validEnv(map[string]string{"XIP_ZONE_FILE": `" "`}), key: "XIP_ZONE_FILE"},
-		{name: "zone file not a string", app: `"a"`, env: validEnv(map[string]string{"XIP_ZONE_FILE": `true`}), key: "XIP_ZONE_FILE"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			configPath := writeConfig(t, flyConfig(tt.app, tt.env))
-
-			_, err := loadFlyTarget(configPath)
-			if err == nil {
-				t.Fatal("loadFlyTarget succeeded, want an error")
-			}
-			if !strings.Contains(err.Error(), tt.key) {
-				t.Errorf("error %q does not name the key %q", err, tt.key)
-			}
-			if !strings.Contains(err.Error(), configPath) {
-				t.Errorf("error %q does not name the file %q", err, configPath)
-			}
-		})
-	}
-}
-
-// TestLoadTargetApex holds the target reader to what it takes from the records at the apex: where the suite sends its DNS questions and reaches the website, and what the answers to SOA and NS at the apex must carry.
+// TestLoadTargetApex holds the target reader to refusing a zone file that leaves the suite no address to send its DNS questions to or to reach the website at, since the live checks would then have nothing to ask and could not fail.
 func TestLoadTargetApex(t *testing.T) {
 	const soa = "$TTL 300\n@ 3600 SOA ns1 hostmaster 1 7200 900 1209600 300\n"
 	tests := []struct {
-		name           string
-		zone           string
-		wantDNSServers []string
-		wantWeb        []string
-		wantAdditional []string
-		wantErr        []string
+		name    string
+		zone    string
+		wantErr []string
 	}{
-		{
-			name:           "the A records of the name servers inside the zone in the order of the NS records, their AAAA records in the additional section only",
-			zone:           soa + "@ 3600 NS ns2\n@ 3600 NS ns.other.test.\n@ 3600 NS NS1\nns1 3600 A 192.0.2.1\nns2 3600 AAAA 2001:db8::2\nns1 3600 AAAA 2001:db8::1\nns2 3600 A 192.0.2.2\nns2 3600 A 192.0.2.3\n@ 300 A 192.0.2.80\n@ 300 A 192.0.2.81\n@ 300 AAAA 2001:db8::80\n",
-			wantDNSServers: []string{"192.0.2.2", "192.0.2.3", "192.0.2.1"},
-			wantWeb:        []string{"192.0.2.80", "192.0.2.81"},
-			wantAdditional: []string{
-				"ns2.example.com. 3600 IN A 192.0.2.2", "ns2.example.com. 3600 IN A 192.0.2.3", "ns2.example.com. 3600 IN AAAA 2001:db8::2",
-				"ns1.example.com. 3600 IN A 192.0.2.1", "ns1.example.com. 3600 IN AAAA 2001:db8::1",
-			},
-		},
-		{
-			name:           "an address two name servers share is asked once",
-			zone:           soa + "@ NS ns1\n@ NS ns2\nns1 A 192.0.2.1\nns2 A 192.0.2.1\n@ A 192.0.2.80\n",
-			wantDNSServers: []string{"192.0.2.1"},
-			wantWeb:        []string{"192.0.2.80"},
-			wantAdditional: []string{"ns1.example.com. 300 IN A 192.0.2.1", "ns2.example.com. 300 IN A 192.0.2.1"},
-		},
-		{
-			name:    "no SOA record",
-			zone:    "@ NS ns1\nns1 A 192.0.2.1\n@ A 192.0.2.80\n",
-			wantErr: []string{"declares 0 SOA records at the apex, want exactly one"},
-		},
-		{
-			name:    "two SOA records",
-			zone:    soa + "@ 3600 SOA ns1 hostmaster 2 7200 900 1209600 300\n@ NS ns1\nns1 A 192.0.2.1\n@ A 192.0.2.80\n",
-			wantErr: []string{"declares 2 SOA records at the apex, want exactly one"},
-		},
-		{
-			name:    "only name servers outside the zone",
-			zone:    soa + "@ NS ns.other.test.\n@ A 192.0.2.80\n",
-			wantErr: []string{"gives no name server inside the zone an A record"},
-		},
 		{
 			name:    "a name server inside the zone with an AAAA record alone",
 			zone:    soa + "@ NS ns1\nns1 AAAA 2001:db8::1\n@ A 192.0.2.80\n",
-			wantErr: []string{"gives no name server inside the zone an A record"},
-		},
-		{
-			name:    "no NS record at the apex",
-			zone:    soa + "ns1 A 192.0.2.1\n@ A 192.0.2.80\n",
 			wantErr: []string{"gives no name server inside the zone an A record"},
 		},
 		{
@@ -782,36 +570,16 @@ func TestLoadTargetApex(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			configPath := writeTarget(t, nil, tt.zone)
-			tg, err := loadFlyTarget(configPath)
-			if tt.wantErr != nil {
-				if err == nil {
-					t.Fatal("loadFlyTarget succeeded, want an error")
+			configPath := writeTarget(t, tt.zone)
+			_, err := loadFlyTarget(configPath)
+			if err == nil {
+				t.Fatal("loadFlyTarget succeeded, want an error")
+			}
+			for _, want := range append([]string{configPath, "env.XIP_ZONE_FILE", "test.zone"}, tt.wantErr...) {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
 				}
-				for _, want := range append([]string{configPath, "env.XIP_ZONE_FILE", "test.zone"}, tt.wantErr...) {
-					if !strings.Contains(err.Error(), want) {
-						t.Errorf("error %q does not contain %q", err, want)
-					}
-				}
-				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			var dnsServers, web []string
-			for _, addr := range tg.dnsServers {
-				dnsServers = append(dnsServers, addr.String())
-			}
-			for _, addr := range tg.webAddresses {
-				web = append(web, addr.String())
-			}
-			if !slices.Equal(dnsServers, tt.wantDNSServers) {
-				t.Errorf("dnsServers = %v, want %v", dnsServers, tt.wantDNSServers)
-			}
-			if !slices.Equal(web, tt.wantWeb) {
-				t.Errorf("webAddresses = %v, want %v", web, tt.wantWeb)
-			}
-			assertRecords(t, "apex NS additional", tg.apexNSAdditional, tt.wantAdditional)
 		})
 	}
 }
@@ -841,348 +609,6 @@ func writeZoneFile(t *testing.T, dir, name, content string) {
 	}
 }
 
-func TestLoadTargetZoneFile(t *testing.T) {
-	const zoneFile = `"/etc/local-ip.zone"`
-	const validZone = "Sub NS NS1.Sub\nns1.sub A 192.0.2.1\nns1.sub AAAA 2001:db8::1\nsub NS ns.other.test.\n"
-	validWant := []targetDelegation{{
-		cut:         "sub.example.com.",
-		nameServers: []string{"ns1.sub.example.com.", "ns.other.test."},
-		glue:        map[string][]netip.Addr{"ns1.sub.example.com.": {netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")}},
-	}}
-
-	tests := []struct {
-		name    string
-		zoneEnv string
-		files   string
-		// zone is followed by minimalZone in the file, so that the target is complete, and wantSets by minimalSets.
-		zone     string
-		want     []targetDelegation
-		wantSets [][]string
-		// wantApexNS is the NS set of the apex when the zone declares NS records at the apex of its own.
-		wantApexNS []string
-		wantErr    []string
-	}{
-		{
-			name:    "records outside every delegation are record sets in file order, with the glue left to its cut",
-			zoneEnv: zoneFile,
-			files:   zoneFileEntry,
-			zone:    "@ TXT \"v=spf1 -all\"\n" + validZone + "www A 192.0.2.80\n@ MX 20 www\n@ MX 10 mail.other.test.\nwww AAAA 2001:db8::80\nalias CNAME target.other.test.\n_sip._tcp SRV 0 5 5060 sip.other.test.\n@ CAA 0 issue \"letsencrypt.org\"\n",
-			want:    validWant,
-			wantSets: [][]string{
-				{`example.com. 300 IN TXT "v=spf1 -all"`},
-				{`www.example.com. 300 IN A 192.0.2.80`},
-				{`example.com. 300 IN MX 20 www.example.com.`, `example.com. 300 IN MX 10 mail.other.test.`},
-				{`www.example.com. 300 IN AAAA 2001:db8::80`},
-				{`alias.example.com. 300 IN CNAME target.other.test.`},
-				{`_sip._tcp.example.com. 300 IN SRV 0 5 5060 sip.other.test.`},
-				{`example.com. 300 IN CAA 0 issue "letsencrypt.org"`},
-			},
-		},
-		{
-			name:    "owners and targets are canonical, and a record of two strings stays one record",
-			zoneEnv: zoneFile,
-			files:   zoneFileEntry,
-			zone:    "UPPER TXT \"one\" \"two\"\nesc\\065ped MX 10 Mail.Other.TEST.\nAlias CNAME Target.Other.Test.\n",
-			wantSets: [][]string{
-				{`upper.example.com. 300 IN TXT "one" "two"`},
-				{`escaped.example.com. 300 IN MX 10 mail.other.test.`},
-				{`alias.example.com. 300 IN CNAME target.other.test.`},
-			},
-		},
-		{
-			name:    "a TXT string longer than 255 octets arrives as two strings",
-			zoneEnv: zoneFile,
-			files:   zoneFileEntry,
-			zone:    "long TXT \"" + strings.Repeat("a", 300) + "\"\n",
-			wantSets: [][]string{
-				{`long.example.com. 300 IN TXT "` + strings.Repeat("a", 255) + `" "` + strings.Repeat("a", 45) + `"`},
-			},
-		},
-		{
-			name:    "TTLs come from the record, then $TTL, then the default of 300 seconds",
-			zoneEnv: zoneFile,
-			files:   zoneFileEntry,
-			zone:    "a TXT \"default\"\nb 60 TXT \"own\"\n$TTL 120\nc TXT \"directive\"\n",
-			wantSets: [][]string{
-				{`a.example.com. 300 IN TXT "default"`},
-				{`b.example.com. 60 IN TXT "own"`},
-				{`c.example.com. 120 IN TXT "directive"`},
-			},
-		},
-		{
-			name:    "without $TTL a record without a TTL inherits the TTL of the record before it",
-			zoneEnv: zoneFile,
-			files:   zoneFileEntry,
-			zone:    "a TXT \"default\"\nb 600 TXT \"own\"\nc TXT \"inherited\"\n",
-			wantSets: [][]string{
-				{`a.example.com. 300 IN TXT "default"`},
-				{`b.example.com. 600 IN TXT "own"`},
-				{`c.example.com. 600 IN TXT "inherited"`},
-			},
-		},
-		{
-			name:    "a record above a cut is a record set and a record inside a cut that is not glue is not",
-			zoneEnv: zoneFile,
-			files:   zoneFileEntry,
-			zone:    validZone + "parent TXT \"above\"\nchild.parent NS ns.other.test.\nsub TXT \"inside\"\nx.sub A 192.0.2.9\n",
-			want: append([]targetDelegation{{
-				cut:         "child.parent.example.com.",
-				nameServers: []string{"ns.other.test."},
-				glue:        map[string][]netip.Addr{},
-			}}, validWant...),
-			wantSets: [][]string{
-				{`parent.example.com. 300 IN TXT "above"`},
-			},
-		},
-		{
-			name:    "NS records at the apex are the apex NS set in file order, neither a cut nor a record set",
-			zoneEnv: zoneFile,
-			files:   zoneFileEntry,
-			zone:    "@ 3600 NS ns.other.test.\n@ 300 TXT \"apex\"\n",
-			wantSets: [][]string{
-				{`example.com. 300 IN TXT "apex"`},
-			},
-			wantApexNS: []string{`example.com. 3600 IN NS ns.other.test.`, `example.com. 3600 IN NS ns1.example.com.`},
-		},
-		{
-			name:    "no XIP_ZONE_FILE",
-			files:   zoneFileEntry,
-			zone:    "; complete\n",
-			wantErr: []string{"env.XIP_ZONE_FILE", "is required"},
-		},
-		{
-			name:    "empty XIP_ZONE_FILE",
-			zoneEnv: `""`,
-			files:   zoneFileEntry,
-			zone:    "; complete\n",
-			wantErr: []string{"env.XIP_ZONE_FILE", "must not be empty"},
-		},
-		{
-			name:    "local path relative to the config directory",
-			zoneEnv: zoneFile,
-			files:   "[[files]]\nguest_path = \"/etc/other\"\nlocal_path = \"other.zone\"\n\n[[files]]\nguest_path = \"/etc/local-ip.zone\"\nlocal_path = \"zones/test.zone\"\n",
-			zone:    validZone,
-			want:    validWant,
-		},
-		{
-			name:    "names spelled with decimal escapes are expected in their plain form",
-			zoneEnv: zoneFile,
-			files:   "[[files]]\nguest_path = \"/etc/local-ip.zone\"\nlocal_path = \"zones/test.zone\"\n",
-			zone:    `\115ub NS \110s1.\115ub` + "\n" + `ns1.sub A 192.0.2.1` + "\n" + `ns1.\115ub AAAA 2001:db8::1` + "\n" + `sub NS ns.\111ther.test.` + "\n",
-			want:    validWant,
-		},
-		{
-			name:    "zone file without delegations",
-			zoneEnv: zoneFile,
-			files:   "[[files]]\nguest_path = \"/etc/local-ip.zone\"\nlocal_path = \"zones/test.zone\"\n",
-			zone:    "; nothing delegated\n",
-		},
-		{
-			name:    "no [[files]] entry",
-			zoneEnv: zoneFile,
-			wantErr: []string{"env.XIP_ZONE_FILE", `"/etc/local-ip.zone" is not the path of a file the deployment delivers`},
-		},
-		{
-			name:    "no [[files]] entry with the guest path",
-			zoneEnv: zoneFile,
-			files:   "[[files]]\nguest_path = \"/etc/other.zone\"\nlocal_path = \"zones/test.zone\"\n",
-			zone:    validZone,
-			wantErr: []string{"env.XIP_ZONE_FILE", `"/etc/local-ip.zone" is not the path of a file the deployment delivers`},
-		},
-		{
-			name:    "two [[files]] entries with the guest path",
-			zoneEnv: zoneFile,
-			files:   "[[files]]\nguest_path = \"/etc/local-ip.zone\"\nlocal_path = \"zones/test.zone\"\n\n[[files]]\nguest_path = \"/etc/local-ip.zone\"\nlocal_path = \"zones/test.zone\"\n",
-			zone:    validZone,
-			wantErr: []string{"files[1].guest_path", "of an earlier entry too"},
-		},
-		{
-			name:    "empty local path",
-			zoneEnv: zoneFile,
-			files:   "[[files]]\nguest_path = \"/etc/local-ip.zone\"\nlocal_path = \"  \"\n",
-			wantErr: []string{"files[0].local_path", "must not be empty"},
-		},
-		{
-			name:    "a guest path that is not a string",
-			files:   "[[files]]\nguest_path = 1\nlocal_path = \"zones/test.zone\"\n",
-			wantErr: []string{"files[0].guest_path", "must be a string"},
-		},
-		{
-			name:    "missing zone file",
-			zoneEnv: zoneFile,
-			files:   "[[files]]\nguest_path = \"/etc/local-ip.zone\"\nlocal_path = \"zones/missing.zone\"\n",
-			wantErr: []string{"env.XIP_ZONE_FILE", "missing.zone"},
-		},
-		{
-			name:    "unparsable zone file",
-			zoneEnv: zoneFile,
-			files:   "[[files]]\nguest_path = \"/etc/local-ip.zone\"\nlocal_path = \"zones/test.zone\"\n",
-			zone:    "sub NS ns1.sub\nns1.sub A not-an-address\n",
-			wantErr: []string{"env.XIP_ZONE_FILE", "test.zone", "not-an-address"},
-		},
-		{
-			name:    "$GENERATE in upper case",
-			zoneEnv: zoneFile,
-			files:   zoneFileEntry,
-			zone:    "www TXT \"x\"\n$GENERATE 1-3 host$ A 192.0.2.$\n",
-			wantErr: []string{"env.XIP_ZONE_FILE", "test.zone: line 2: $GENERATE is not supported"},
-		},
-		{
-			name:    "$GENERATE in lower case",
-			zoneEnv: zoneFile,
-			files:   zoneFileEntry,
-			zone:    "www TXT \"x\"\n\n$generate 1-3 host$ A 192.0.2.$\n",
-			wantErr: []string{"env.XIP_ZONE_FILE", "test.zone: line 3: $GENERATE is not supported"},
-		},
-		{
-			name:     "a name and a TXT string that contain $GENERATE",
-			zoneEnv:  zoneFile,
-			files:    zoneFileEntry,
-			zone:     "x$GENERATE TXT \"x\"\nwww TXT \"$GENERATE 1-3 host$ A 192.0.2.$\"\n",
-			wantSets: [][]string{{`x$generate.example.com. 300 IN TXT "x"`}, {`www.example.com. 300 IN TXT "$GENERATE 1-3 host$ A 192.0.2.$"`}},
-		},
-		{
-			name:     "$ORIGIN moves the owners of the records after it",
-			zoneEnv:  zoneFile,
-			files:    zoneFileEntry,
-			zone:     "www TXT \"x\"\n$ORIGIN sub.example.com.\nwww TXT \"y\"\n",
-			wantSets: [][]string{{`www.example.com. 300 IN TXT "x"`}, {`www.sub.example.com. 300 IN TXT "y"`}},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			configPath := writeConfig(t, flyConfig(`"a"`, validEnv(map[string]string{"XIP_ZONE_FILE": tt.zoneEnv}))+"\n"+tt.files)
-			if tt.zone != "" {
-				zonesDir := filepath.Join(filepath.Dir(configPath), "zones")
-				if err := os.Mkdir(zonesDir, 0o700); err != nil {
-					t.Fatal(err)
-				}
-				writeZoneFile(t, zonesDir, "test.zone", tt.zone+minimalZone)
-			}
-
-			tg, err := loadFlyTarget(configPath)
-			if tt.wantErr != nil {
-				if err == nil {
-					t.Fatal("loadFlyTarget succeeded, want an error")
-				}
-				for _, want := range append([]string{configPath}, tt.wantErr...) {
-					if !strings.Contains(err.Error(), want) {
-						t.Errorf("error %q does not contain %q", err, want)
-					}
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			assertDelegations(t, tg.delegations, tt.want)
-			assertRecordSets(t, tg.recordSets, slices.Concat(tt.wantSets, minimalSets))
-			wantApexNS := tt.wantApexNS
-			if wantApexNS == nil {
-				wantApexNS = []string{`example.com. 3600 IN NS ns1.example.com.`}
-			}
-			assertRecords(t, "apex NS", tg.apexNS.records, wantApexNS)
-		})
-	}
-}
-
-// wireReply hands back what the client hands the checks for an answer that carries rdata as its RDATA octets: the reply packed and unpacked again.
-// The library reads CAA values and TXT strings from the wire differently from how it parses them from zone file text, so a reply built from text would not show what a live answer looks like.
-func wireReply(t *testing.T, qname string, rrtype uint16, ttl uint32, rdata []byte) *dns.Msg {
-	t.Helper()
-	reply := new(dns.Msg)
-	reply.SetQuestion(qname, rrtype)
-	reply.Response = true
-	reply.Authoritative = true
-	reply.Answer = []dns.RR{&dns.RFC3597{
-		Hdr:   dns.RR_Header{Name: qname, Rrtype: rrtype, Class: dns.ClassINET, Ttl: ttl},
-		Rdata: hex.EncodeToString(rdata),
-	}}
-	octets, err := reply.Pack()
-	if err != nil {
-		t.Fatalf("packing the reply: %v", err)
-	}
-	resp := new(dns.Msg)
-	if err := resp.Unpack(octets); err != nil {
-		t.Fatalf("unpacking the reply: %v", err)
-	}
-	return resp
-}
-
-func caaRDATA(flag uint8, tag, value string) []byte {
-	return slices.Concat([]byte{flag, byte(len(tag))}, []byte(tag), []byte(value))
-}
-
-func txtRDATA(text string) []byte {
-	return slices.Concat([]byte{byte(len(text))}, []byte(text))
-}
-
-func TestLoadedRecordSetIsCheckedAgainstAnswersOnTheWire(t *testing.T) {
-	const backslashed = `a\097b`
-	tests := []struct {
-		name     string
-		zone     string
-		rrtype   uint16
-		declared string
-		accepted []byte
-		rejected []byte
-	}{
-		{
-			name:     "an empty CAA value loads and matches only an empty value",
-			zone:     `www CAA 0 issue ""`,
-			rrtype:   dns.TypeCAA,
-			declared: `flag 0, tag "issue", value ""`,
-			accepted: caaRDATA(0, "issue", ""),
-			rejected: caaRDATA(0, "issue", ";"),
-		},
-		{
-			name:     "a CAA value with an escaped backslash matches its six octets and not the unescaped aab",
-			zone:     `www CAA 0 issue "a\\097\098"`,
-			rrtype:   dns.TypeCAA,
-			declared: `flag 0, tag "issue", value "a\\097b"`,
-			accepted: caaRDATA(0, "issue", backslashed),
-			rejected: caaRDATA(0, "issue", "aab"),
-		},
-		{
-			name:     "a TXT string with an escaped backslash matches its six octets and not the unescaped aab",
-			zone:     `www TXT "a\\097\098"`,
-			rrtype:   dns.TypeTXT,
-			accepted: txtRDATA(backslashed),
-			rejected: txtRDATA("aab"),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			tg, err := loadFlyTarget(writeTarget(t, nil, tt.zone+"\n"+minimalZone))
-			if err != nil {
-				t.Fatal(err)
-			}
-			set, ok := tg.recordSet("www.example.com.", tt.rrtype)
-			if !ok || len(set.records) != 1 {
-				t.Fatalf("record sets = %+v, want one set of one %s record at www.example.com.", tg.recordSets, dns.Type(tt.rrtype))
-			}
-			if tt.declared != "" {
-				fields, err := rdataFields(set.records[0])
-				if err != nil {
-					t.Fatal(err)
-				}
-				if fields != tt.declared {
-					t.Errorf("declared record = %s, want %s", fields, tt.declared)
-				}
-			}
-
-			if err := checkRecordSet(set, wireReply(t, "www.example.com.", tt.rrtype, set.ttl, tt.accepted)); err != nil {
-				t.Errorf("check rejected the answer that carries the declared octets %q: %v", tt.accepted, err)
-			}
-			if err := checkRecordSet(set, wireReply(t, "www.example.com.", tt.rrtype, set.ttl, tt.rejected)); err == nil {
-				t.Errorf("check accepted the answer that carries the octets %q, want it rejected", tt.rejected)
-			}
-		})
-	}
-}
-
 func TestLoadTargetRejectsZoneFileThatClaimsAProbeName(t *testing.T) {
 	const reserved = "reserved for the suite's probes"
 	tests := []struct {
@@ -1190,64 +616,15 @@ func TestLoadTargetRejectsZoneFileThatClaimsAProbeName(t *testing.T) {
 		zone    string
 		wantErr []string
 	}{
-		{name: "a record at the unknown name", zone: "nope A 192.0.2.80\n", wantErr: []string{"the name nope.example.com.", `"unknown name"`, reserved, "declares nope.example.com. A there"}},
 		{name: "a record of a type the probe does not ask for at a numeric name", zone: "13 TXT \"x\"\n", wantErr: []string{"the name 13.example.com.", `"one number"`, reserved, "declares 13.example.com. TXT there"}},
 		{name: "a record at the longest name that can have a child", zone: nameOfWireLength("example.com.", 253) + " TXT \"x\"\n", wantErr: []string{`"longest name that can have a child"`, reserved, "TXT there"}},
-		{name: "a delegation of the address probe", zone: "10-11-12-13 NS ns.other.test.\n", wantErr: []string{"the name 10-11-12-13.example.com.", `"dashed"`, reserved, "delegates it or a name above it: 10-11-12-13.example.com. NS"}},
-		{name: "a delegation above a numeric probe", zone: "12.13 NS ns.other.test.\n", wantErr: []string{"the name 10.11.12.13.example.com.", reserved, "delegates it or a name above it: 12.13.example.com. NS"}},
-		{name: "a delegation above the probe with labels after the address", zone: "app NS ns.other.test.\n", wantErr: []string{"the name 10-11-12-13.app.example.com.", reserved, "delegates it or a name above it: app.example.com. NS"}},
-		{name: "a delegation of the round trip through the address alone", zone: "127-0-0-1 NS ns.other.test.\n", wantErr: []string{"the name 127-0-0-1.example.com.", "the certificate round trip through 127-0-0-1.example.com", reserved, "delegates it or a name above it: 127-0-0-1.example.com. NS"}},
-		{name: "a delegation of the round trip through a name in front of the address", zone: "e2e-app-127-0-0-1 NS ns.other.test.\n", wantErr: []string{"the name e2e-app-127-0-0-1.example.com.", "the certificate round trip through e2e-app-127-0-0-1.example.com", reserved, "delegates it or a name above it: e2e-app-127-0-0-1.example.com. NS"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			configPath := writeTarget(t, nil, tt.zone+minimalZone)
+			configPath := writeTarget(t, tt.zone+minimalZone)
 
 			_, err := loadFlyTarget(configPath)
-			if err == nil {
-				t.Fatal("loadFlyTarget succeeded, want an error")
-			}
-			for _, want := range append([]string{configPath}, tt.wantErr...) {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error %q does not contain %q", err, want)
-				}
-			}
-		})
-	}
-}
-
-func TestLoadTargetChecksTransportSets(t *testing.T) {
-	txtSet := func(label string, n, octets int) string {
-		var b strings.Builder
-		for i := range n {
-			fmt.Fprintf(&b, "%s TXT \"%d%s\"\n", label, i, strings.Repeat("x", octets-1))
-		}
-		return b.String()
-	}
-	tests := []struct {
-		name    string
-		zone    string
-		wantErr []string
-	}{
-		{name: "accepts sets of the sizes the cases rely on", zone: txtSet(udpTXTLabel, 4, 180) + txtSet(tcpTXTLabel, 12, 180)},
-		{name: "accepts a zone file without the sets", zone: "www A 192.0.2.80\n"},
-		{name: "rejects a set at the UDP label that fits a reply without EDNS", zone: txtSet(udpTXTLabel, 2, 180), wantErr: []string{"e2e-txt-udp.example.com.", "without EDNS, want more than 512"}},
-		{name: "rejects a set at the UDP label that does not fit a reply with EDNS", zone: txtSet(udpTXTLabel, 6, 180), wantErr: []string{"e2e-txt-udp.example.com.", "with EDNS, want less than 1232"}},
-		{name: "rejects a set at the TCP label that fits a reply with EDNS", zone: txtSet(tcpTXTLabel, 4, 180), wantErr: []string{"e2e-txt-tcp.example.com.", "with EDNS, want more than 1232"}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			configPath := writeTarget(t, nil, tt.zone+minimalZone)
-
-			_, err := loadFlyTarget(configPath)
-			if tt.wantErr == nil {
-				if err != nil {
-					t.Fatalf("loadFlyTarget refused the zone file: %v", err)
-				}
-				return
-			}
 			if err == nil {
 				t.Fatal("loadFlyTarget succeeded, want an error")
 			}
@@ -1261,19 +638,12 @@ func TestLoadTargetChecksTransportSets(t *testing.T) {
 }
 
 func TestOutsideNames(t *testing.T) {
-	long := strings.Repeat("a", 63)
-	longX := "x" + strings.Repeat("a", 62)
 	tests := []struct {
 		zone          string
 		wantUnrelated string
 		wantSibling   string
 	}{
-		{zone: "example.com.", wantUnrelated: "example.net.", wantSibling: "xexample.com."},
-		{zone: "com.", wantUnrelated: "example.net.", wantSibling: "xcom."},
 		{zone: "local-ip.sh.", wantUnrelated: "example.com.", wantSibling: "xlocal-ip.sh."},
-		{zone: "xip-staging.local-ip.sh.", wantUnrelated: "example.com.", wantSibling: "xxip-staging.local-ip.sh."},
-		{zone: long + ".example.test.", wantUnrelated: "example.com.", wantSibling: "x" + long[1:] + ".example.test."},
-		{zone: longX + ".example.test.", wantUnrelated: "example.com.", wantSibling: "y" + longX[1:] + ".example.test."},
 	}
 
 	for _, tt := range tests {

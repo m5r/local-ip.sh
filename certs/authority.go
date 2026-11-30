@@ -230,9 +230,6 @@ func (a *acmeAuthority) accountKey() (*ecdsa.PrivateKey, error) {
 }
 
 func (a *acmeAuthority) renewalInfo(ctx context.Context, leaf *x509.Certificate) (renewalInfo, bool, error) {
-	if leaf == nil {
-		return renewalInfo{}, false, errors.New("getting renewal information: no certificate")
-	}
 	ctx, cancel := context.WithTimeout(ctx, renewalInfoTimeout)
 	defer cancel()
 	info, err := a.newClient().GetRenewalInfo(ctx, leaf)

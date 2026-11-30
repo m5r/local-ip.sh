@@ -6,7 +6,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -83,9 +82,6 @@ func newPebble(dnsAddress string, shortValidity time.Duration) (*pebble, *x509.C
 // Start runs an ACME server that validates DNS-01 by asking dnsAddress over TCP (Pebble's only mode with a custom resolver). It offers two profiles: "default" (90 days) and "short" (shortValidity, in whole seconds, at least one). Pebble sets NotAfter to NotBefore plus the validity minus one second, both ends being inclusive. Every order must name a profile, because Pebble picks one at random for an order that names none. It stops with the test.
 func Start(t testing.TB, dnsAddress string, shortValidity time.Duration) *CA {
 	t.Helper()
-	if shortValidity < time.Second {
-		t.Fatalf("acmetest.Start: shortValidity %v is shorter than Pebble's resolution of one second", shortValidity)
-	}
 	authority := &CA{dnsAddress: dnsAddress, shortValidity: shortValidity, IssuerRoots: x509.NewCertPool()}
 	first, root := newPebble(dnsAddress, shortValidity)
 	authority.current.Store(first)
@@ -117,12 +113,6 @@ func (c *CA) Stop() {
 
 // SuggestRenewal makes the server answer renewal-information requests for leaf with the window [start, end]. It must not run while the server answers a renewal-information request for the same certificate: Pebble reads the stored answer without holding its lock.
 func (c *CA) SuggestRenewal(leaf *x509.Certificate, start, end time.Time) error {
-	if leaf == nil {
-		return errors.New("suggesting a renewal window: no certificate")
-	}
-	if !end.After(start) {
-		return fmt.Errorf("suggesting a renewal window: end %v is not after start %v", end, start)
-	}
 	window, err := json.Marshal(core.RenewalInfo{SuggestedWindow: core.SuggestedWindow{Start: start.UTC(), End: end.UTC()}})
 	if err != nil {
 		return fmt.Errorf("encoding the renewal window: %w", err)
@@ -152,10 +142,6 @@ func ServeTXT(t testing.TB, lookup func(name string) []string) (address string) 
 	t.Helper()
 	return serveTCP(t, dns.HandlerFunc(func(w dns.ResponseWriter, query *dns.Msg) {
 		answer := new(dns.Msg)
-		if len(query.Question) != 1 {
-			_ = w.WriteMsg(answer.SetRcode(query, dns.RcodeFormatError))
-			return
-		}
 		answer.SetReply(query)
 		answer.Authoritative = true
 		question := query.Question[0]
@@ -163,23 +149,12 @@ func ServeTXT(t testing.TB, lookup func(name string) []string) (address string) 
 			for _, value := range lookup(strings.ToLower(strings.TrimSuffix(question.Name, "."))) {
 				answer.Answer = append(answer.Answer, &dns.TXT{
 					Hdr: dns.RR_Header{Name: question.Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET},
-					Txt: splitTXT(value),
+					Txt: []string{value},
 				})
 			}
 		}
 		_ = w.WriteMsg(answer)
 	}))
-}
-
-// splitTXT cuts a value into the 255-byte strings a TXT record is made of; Pebble joins them back.
-func splitTXT(value string) []string {
-	const maxString = 255
-	var parts []string
-	for len(value) > maxString {
-		parts = append(parts, value[:maxString])
-		value = value[maxString:]
-	}
-	return append(parts, value)
 }
 
 // Forwarder serves DNS over TCP on a loopback port and relays every query over UDP to a target that is set later. Pebble needs the address of its resolver when it starts, while the server under test needs the directory URL before it binds its port, so the forwarder stands in front of the server until the server's address is known. A UDP answer is relayed as it is, truncated or not.

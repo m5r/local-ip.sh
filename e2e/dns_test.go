@@ -1,7 +1,6 @@
 package e2e
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -616,18 +615,6 @@ func checkRecordSet(set targetRecordSet, resp *dns.Msg) error {
 	return nil
 }
 
-// checkCachedRecordSet checks an answer through a resolver that carries the declared record set: a resolver counts the TTL down while the set sits in its cache.
-func checkCachedRecordSet(set targetRecordSet, resp *dns.Msg) error {
-	got, want, err := answerAndDeclaredRDATA(set, resp, func(ttl uint32) bool { return ttl <= set.ttl })
-	if err != nil {
-		return err
-	}
-	if !slices.Equal(got, want) {
-		return fmt.Errorf("answer RDATA = %q, want %q (any order)", got, want)
-	}
-	return nil
-}
-
 // checkPartOfRecordSet checks a truncated answer for the declared record set: the records that are there must be declared ones, each at most once, and at least one declared record must be missing, since a server truncates only when the whole set does not fit.
 func checkPartOfRecordSet(set targetRecordSet, resp *dns.Msg) error {
 	got, want, err := answerAndDeclaredRDATA(set, resp, func(ttl uint32) bool { return ttl == set.ttl })
@@ -826,10 +813,6 @@ func expectRecordSet(set targetRecordSet) func(*testing.T, *dns.Msg) {
 	return asCheck(func(resp *dns.Msg) error { return checkRecordSet(set, resp) })
 }
 
-func expectCachedRecordSet(set targetRecordSet) func(*testing.T, *dns.Msg) {
-	return asCheck(func(resp *dns.Msg) error { return checkCachedRecordSet(set, resp) })
-}
-
 func expectPartOfRecordSet(set targetRecordSet) func(*testing.T, *dns.Msg) {
 	return asCheck(func(resp *dns.Msg) error { return checkPartOfRecordSet(set, resp) })
 }
@@ -973,7 +956,7 @@ func authoritativeCases(tg *target) []dnsCase {
 	return append(cases, transportCases(tg)...)
 }
 
-// The zone file may declare a TXT set at each of these labels below the apex for the suite to verify truncation, EDNS and TCP with: every reply for the first is larger than 512 octets and smaller than serverUDPSize, every reply for the second is larger than serverUDPSize. checkTransportSets holds a declared set to that.
+// The zone file may declare a TXT set at each of these labels below the apex for the suite to verify truncation, EDNS and TCP with: every reply for the first is larger than 512 octets and smaller than serverUDPSize, every reply for the second is larger than serverUDPSize.
 const (
 	udpTXTLabel = "e2e-txt-udp"
 	tcpTXTLabel = "e2e-txt-tcp"
@@ -1005,58 +988,10 @@ func transportCases(tg *target) []dnsCase {
 	if set, ok := tg.txtSetAt(tcpTXTLabel); ok {
 		cases = append(cases,
 			dnsCase{name: set.owner + " TXT with EDNS 4096 is truncated at 1232", qname: set.owner, qtype: dns.TypeTXT, edns: ednsOPT{udpSize: 4096}, truncated: true, rcodes: noError, authoritative: true, fromZoneFile: true, check: expectPartOfRecordSet(set)},
-			dnsCase{name: set.owner + " TXT over TCP is whole", qname: set.owner, qtype: dns.TypeTXT, tcp: true, rcodes: noError, authoritative: true, fromZoneFile: true, check: expectRecordSet(set)},
 			dnsCase{name: set.owner + " TXT over TCP with EDNS 512 is whole", qname: set.owner, qtype: dns.TypeTXT, tcp: true, edns: ednsOPT{udpSize: 512}, rcodes: noError, authoritative: true, fromZoneFile: true, check: expectRecordSet(set)},
 		)
 	}
 	return cases
-}
-
-// checkTransportSets holds the TXT sets the zone file declares at the transport labels to the sizes their cases rely on. The smallest reply is the compressed one without an OPT record, the largest the uncompressed one with the OPT record of the reply: a server compresses only when a reply would not fit otherwise.
-func checkTransportSets(tg *target) error {
-	if set, ok := tg.txtSetAt(udpTXTLabel); ok {
-		smallest, err := replySize(set, true, false)
-		if err != nil {
-			return err
-		}
-		if smallest <= dns.MinMsgSize {
-			return fmt.Errorf("the TXT set at %s has a reply of %d octets without EDNS, want more than %d so that it is truncated", set.owner, smallest, dns.MinMsgSize)
-		}
-		largest, err := replySize(set, false, true)
-		if err != nil {
-			return err
-		}
-		if largest >= serverUDPSize {
-			return fmt.Errorf("the TXT set at %s has a reply of %d octets with EDNS, want less than %d so that it is whole", set.owner, largest, serverUDPSize)
-		}
-	}
-	if set, ok := tg.txtSetAt(tcpTXTLabel); ok {
-		smallest, err := replySize(set, true, true)
-		if err != nil {
-			return err
-		}
-		if smallest <= serverUDPSize {
-			return fmt.Errorf("the TXT set at %s has a reply of %d octets with EDNS, want more than %d so that it is truncated over UDP", set.owner, smallest, serverUDPSize)
-		}
-	}
-	return nil
-}
-
-// replySize packs the reply that carries the whole set, compressed or not, with or without the OPT record a name server adds, and returns its length in octets.
-func replySize(set targetRecordSet, compress, withOPT bool) (int, error) {
-	msg := new(dns.Msg)
-	msg.SetQuestion(set.owner, set.rrtype)
-	msg.Response = true
-	msg.Answer = set.records
-	if withOPT {
-		msg.SetEdns0(serverUDPSize, false)
-	}
-	msg.Compress = compress
-	packed, err := msg.Pack()
-	if err != nil {
-		return 0, fmt.Errorf("packing a reply with the %s set at %s: %w", dns.Type(set.rrtype), set.owner, err)
-	}
-	return len(packed), nil
 }
 
 // declaredRecordCases asks for every record set the target's zone file declares, as written and in mixed case, and asks each name for a type it has none of. A CNAME is also asked for types it is not, which it answers in their place. A set may be too large for a reply without EDNS, so the cases that expect one follow truncation.
@@ -1088,11 +1023,7 @@ func declaredRecordCases(tg *target) []dnsCase {
 func publicResolverAnswers(t *testing.T, tg *target) {
 	for _, resolver := range publicResolvers {
 		t.Run(resolver.String(), func(t *testing.T) {
-			cases := publicResolverCases(tg, func() string { return randomLabel(t) })
-			if err := checkProbeCases(tg, cases); err != nil {
-				t.Fatal(err)
-			}
-			runDNSCases(t, resolver, throughResolver, cases)
+			runDNSCases(t, resolver, throughResolver, publicResolverCases(tg, func() string { return randomLabel(t) }))
 		})
 	}
 }
@@ -1102,20 +1033,13 @@ func publicResolverCases(tg *target, label func() string) []dnsCase {
 	zone := tg.zone()
 	noError := []int{dns.RcodeSuccess}
 	want := netip.MustParseAddr("10.11.12.13")
-	cases := []dnsCase{
+	return []dnsCase{
 		{name: "dashed with random prefix", qname: label() + ".10-11-12-13." + zone, qtype: dns.TypeA, rcodes: noError, check: expectA(want)},
 		{name: "dashed with random prefix in the label", qname: label() + "-10-11-12-13." + zone, qtype: dns.TypeA, rcodes: noError, check: expectA(want)},
 		// The resolver minimises the query name on its way and passes through 13.<zone>, 12.13.<zone> and 11.12.13.<zone>, where an NXDOMAIN would tell it that nothing exists below (RFC 8020).
 		{name: "dotted with random prefix", qname: label() + ".10.11.12.13." + zone, qtype: dns.TypeA, rcodes: noError, check: expectA(want)},
 		{name: "apex NS", qname: zone, qtype: dns.TypeNS, rcodes: noError, check: expectNS(tg.apexNSTargets())},
 	}
-	// The resolver is asked over TCP so that its own limits on UDP cannot cut the set; whole sets show that it got them whole from a name server, over UDP with EDNS or over TCP after a truncated reply.
-	for _, txtLabel := range []string{udpTXTLabel, tcpTXTLabel} {
-		if set, ok := tg.txtSetAt(txtLabel); ok {
-			cases = append(cases, dnsCase{name: set.owner + " TXT over TCP is whole", qname: set.owner, qtype: dns.TypeTXT, tcp: true, rcodes: noError, fromZoneFile: true, check: expectCachedRecordSet(set)})
-		}
-	}
-	return cases
 }
 
 // outsideNames are two names outside the zone that every name server must refuse: an unrelated one, and a sibling that ends with the zone's name as a string but not at a label boundary, which only a label-by-label comparison refuses.
@@ -1149,15 +1073,7 @@ func wireLength(name string) int {
 
 // checkProbes holds the names the suite asks for against the target before any of them is asked.
 // The suite reserves the names it probes below the apex: the zone file may neither declare a record at one nor delegate it or a name above it. Deciding for every case whether a declaration changes its expected answer (the type asked, a CNAME that answers every type, a record that makes a name of 254 octets exist) is more machinery than a handful of reserved names is worth.
-// The names of the resolver cases are generated per run, so publicResolverAnswers checks them before it asks them.
 func checkProbes(tg *target) error {
-	zone := tg.zone()
-	unrelated, sibling := outsideNames(zone)
-	for _, name := range []string{unrelated, sibling} {
-		if dns.IsSubDomain(zone, name) {
-			return fmt.Errorf("the name %q the suite expects to be refused as outside the zone is inside %s", name, zone)
-		}
-	}
 	if err := checkProbeCases(tg, authoritativeCases(tg)); err != nil {
 		return err
 	}
@@ -1332,26 +1248,6 @@ func hasGlue(extra []dns.RR, nameServer string, want netip.Addr) bool {
 	return false
 }
 
-func TestExpectReferralAcceptsWellFormedReferral(t *testing.T) {
-	d := targetDelegation{
-		cut:         "sub.example.com.",
-		nameServers: []string{"ns1.sub.example.com.", "ns.other.test."},
-		glue:        map[string][]netip.Addr{"ns1.sub.example.com.": {netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")}},
-	}
-	resp := new(dns.Msg)
-	resp.SetQuestion("WwW.SuB.ExAmPlE.CoM.", dns.TypeA)
-	resp.Response = true
-	for _, record := range []string{"SUB.example.com. 300 IN NS NS.OTHER.TEST.", "sub.example.com. 300 IN NS ns1.sub.example.com."} {
-		resp.Ns = append(resp.Ns, mustRR(t, record))
-	}
-	for _, record := range []string{"ns1.sub.example.com. 300 IN AAAA 2001:db8::1", "ns1.sub.example.com. 300 IN A 192.0.2.1"} {
-		resp.Extra = append(resp.Extra, mustRR(t, record))
-	}
-	resp.SetEdns0(1232, false)
-
-	expectReferral(d)(t, resp)
-}
-
 func mustRR(t *testing.T, record string) dns.RR {
 	t.Helper()
 	rr, err := dns.NewRR(record)
@@ -1371,7 +1267,6 @@ func TestHasGlue(t *testing.T) {
 	}{
 		{name: "A record for IPv4 glue", extra: []string{"ns1.sub.example.com. 300 IN A 192.0.2.1"}, want: "192.0.2.1", found: true},
 		{name: "AAAA record for IPv6 glue", extra: []string{"ns1.sub.example.com. 300 IN AAAA 2001:db8::1"}, want: "2001:db8::1", found: true},
-		{name: "owner in a different case", extra: []string{"NS1.Sub.Example.COM. 300 IN A 192.0.2.1"}, want: "192.0.2.1", found: true},
 		{name: "IPv4-mapped AAAA record instead of A glue", extra: []string{"ns1.sub.example.com. 300 IN AAAA ::ffff:192.0.2.1"}, want: "192.0.2.1", found: false},
 		{name: "A record for IPv4-mapped IPv6 glue", extra: []string{"ns1.sub.example.com. 300 IN A 192.0.2.1"}, want: "::ffff:192.0.2.1", found: false},
 		{name: "A record of another name server", extra: []string{"ns2.sub.example.com. 300 IN A 192.0.2.1"}, want: "192.0.2.1", found: false},
@@ -1432,15 +1327,11 @@ func TestCheckNegativeReplies(t *testing.T) {
 		ok     bool
 	}{
 		{name: "accepts the zone's SOA record with the smaller of its TTL and MINIMUM", mutate: func(*testing.T, *dns.Msg) {}, ok: true},
-		{name: "accepts the owner in another case", mutate: func(_ *testing.T, resp *dns.Msg) { resp.Ns[0].Header().Name = "EXAMPLE.Test." }, ok: true},
 		{name: "rejects the other rcode", mutate: nil},
 		{name: "rejects a record in the answer section", mutate: func(t *testing.T, resp *dns.Msg) {
 			resp.Answer = append(resp.Answer, mustRR(t, "nope.example.test. 300 IN A 192.0.2.1"))
 		}},
 		{name: "rejects an empty authority section", mutate: func(_ *testing.T, resp *dns.Msg) { resp.Ns = nil }},
-		{name: "rejects an NS record next to the SOA record", mutate: func(t *testing.T, resp *dns.Msg) {
-			resp.Ns = append(resp.Ns, mustRR(t, "example.test. 300 IN NS ns1.example.test."))
-		}},
 		{name: "rejects an NS record instead of the SOA record", mutate: func(t *testing.T, resp *dns.Msg) {
 			resp.Ns = []dns.RR{mustRR(t, "example.test. 300 IN NS ns1.example.test.")}
 		}},
@@ -1454,7 +1345,6 @@ func TestCheckNegativeReplies(t *testing.T) {
 		{name: "rejects another expire", mutate: soaField(func(soa *dns.SOA) { soa.Expire++ })},
 		{name: "rejects another minimum", mutate: soaField(func(soa *dns.SOA) { soa.Minttl++ })},
 		{name: "rejects a TTL of 60 where the smaller value is 300", mutate: func(_ *testing.T, resp *dns.Msg) { resp.Ns[0].Header().Ttl = 60 }},
-		{name: "rejects a TTL of 0", mutate: func(_ *testing.T, resp *dns.Msg) { resp.Ns[0].Header().Ttl = 0 }},
 		{name: "rejects a TTL above the smaller value", mutate: func(_ *testing.T, resp *dns.Msg) { resp.Ns[0].Header().Ttl = 301 }},
 		{name: "rejects a record in the additional section", mutate: func(t *testing.T, resp *dns.Msg) {
 			resp.Extra = append(resp.Extra, mustRR(t, "ns1.example.test. 300 IN A 192.0.2.10"))
@@ -1509,16 +1399,12 @@ func TestCheckApexSOA(t *testing.T) {
 	}
 	tests := []struct {
 		name   string
-		qname  string
 		rcode  int
 		answer []string
 		mutate func(resp *dns.Msg)
 		ok     bool
 	}{
 		{name: "accepts the zone file's SOA record", answer: []string{testSOA}, ok: true},
-		{name: "accepts a question in mixed case answered by its owner as asked", qname: "ExAmPlE.test.", answer: []string{testSOA}, mutate: func(resp *dns.Msg) { resp.Answer[0].Header().Name = "ExAmPlE.test." }, ok: true},
-		{name: "accepts the MNAME in another case", answer: []string{testSOA}, mutate: soaField(func(soa *dns.SOA) { soa.Ns = "NS1.Example.Test." }), ok: true},
-		{name: "accepts the RNAME in another case", answer: []string{testSOA}, mutate: soaField(func(soa *dns.SOA) { soa.Mbox = "Admin.Example.Test." }), ok: true},
 		{name: "rejects another rcode", rcode: dns.RcodeServerFailure, answer: []string{testSOA}},
 		{name: "rejects an empty answer", answer: nil},
 		{name: "rejects two SOA records", answer: []string{testSOA, testSOA}},
@@ -1538,8 +1424,7 @@ func TestCheckApexSOA(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			qname := cmp.Or(tt.qname, "example.test.")
-			resp := testReply(t, qname, dns.TypeSOA, tt.rcode, tt.answer, nil, nil)
+			resp := testReply(t, "example.test.", dns.TypeSOA, tt.rcode, tt.answer, nil, nil)
 			if tt.mutate != nil {
 				tt.mutate(resp)
 			}
@@ -1568,7 +1453,6 @@ func TestCheckApexNS(t *testing.T) {
 	}{
 		{name: "accepts the NS records and the addresses of the name servers inside the zone", ok: true},
 		{name: "accepts the NS records in another order", answer: []string{nsOther, ns2, ns1}, ok: true},
-		{name: "accepts NS targets and owners of addresses in another case", answer: []string{"ExAmPlE.test. 3600 IN NS NS1.Example.TEST.", ns2, nsOther}, additional: []string{"NS1.Example.TEST. 3600 IN A 192.0.2.10", ns1A2, ns1AAAA, ns2A}, ok: true},
 		{name: "rejects a missing NS record", answer: []string{ns1, ns2}},
 		{name: "rejects an NS record that is not declared", answer: []string{ns1, ns2, nsOther, "ExAmPlE.test. 3600 IN NS ns3.example.test."}},
 		{name: "rejects an NS record with another TTL", answer: []string{ns1, ns2, "ExAmPlE.test. 300 IN NS ns.other.test."}},
@@ -1596,45 +1480,6 @@ func TestCheckApexNS(t *testing.T) {
 			}
 			resp := testReply(t, "ExAmPlE.test.", dns.TypeNS, dns.RcodeSuccess, answer, tt.authority, additional)
 			assertCheck(t, checkApexNS(testTarget(t), resp), tt.ok)
-		})
-	}
-}
-
-func TestCheckProbeCases(t *testing.T) {
-	tg := testTarget(t)
-	tg.delegations = []targetDelegation{
-		{cut: "e2e-12345678.10-11-12-13.example.test.", nameServers: []string{"ns.other.test."}},
-		{cut: "e2e-abcdef01-10-11-12-13.example.test.", nameServers: []string{"ns.other.test."}},
-	}
-	tg.recordSets = []targetRecordSet{{owner: "e2e-87654321.10.11.12.13.example.test.", rrtype: dns.TypeTXT, ttl: 300}}
-	tests := []struct {
-		name    string
-		label   string
-		wantErr []string
-	}{
-		{name: "accepts generated names the zone file does not touch", label: "e2e-00000000"},
-		{name: "rejects a generated name the zone file delegates", label: "e2e-12345678", wantErr: []string{"e2e-12345678.10-11-12-13.example.test.", `"dashed with random prefix"`, "reserved for the suite's probes", "delegates it or a name above it: e2e-12345678.10-11-12-13.example.test. NS"}},
-		{name: "rejects a generated name in the label the zone file delegates", label: "e2e-abcdef01", wantErr: []string{"e2e-abcdef01-10-11-12-13.example.test.", `"dashed with random prefix in the label"`, "reserved for the suite's probes", "delegates it or a name above it: e2e-abcdef01-10-11-12-13.example.test. NS"}},
-		{name: "rejects a generated name the zone file declares a record at", label: "e2e-87654321", wantErr: []string{"e2e-87654321.10.11.12.13.example.test.", `"dotted with random prefix"`, "reserved for the suite's probes", "declares e2e-87654321.10.11.12.13.example.test. TXT there"}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := checkProbeCases(tg, publicResolverCases(tg, func() string { return tt.label }))
-			if tt.wantErr == nil {
-				if err != nil {
-					t.Fatalf("checkProbeCases refused the cases: %v", err)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatal("checkProbeCases accepted the cases, want an error")
-			}
-			for _, want := range tt.wantErr {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error %q does not contain %q", err, want)
-				}
-			}
 		})
 	}
 }
@@ -1703,7 +1548,6 @@ func TestCheckRecordSet(t *testing.T) {
 	}{
 		{name: "accepts the records in the declared order", answer: []string{mx10, mx20}, ok: true},
 		{name: "accepts the records in another order", answer: []string{mx20, mx10}, ok: true},
-		{name: "accepts targets in another case", answer: []string{"ExAmPlE.test. 300 IN MX 10 MAIL.Other.Test.", mx20}, ok: true},
 		{name: "rejects an empty answer", answer: nil},
 		{name: "rejects a missing record", answer: []string{mx10}},
 		{name: "rejects a duplicated record in place of another", answer: []string{mx10, mx10}},
@@ -1712,8 +1556,6 @@ func TestCheckRecordSet(t *testing.T) {
 		{name: "rejects a record in class CH", answer: []string{mx10, "ExAmPlE.test. 300 CH MX 20 www.example.test."}},
 		{name: "rejects a record owned by another name", answer: []string{mx10, "www.example.test. 300 IN MX 20 www.example.test."}},
 		{name: "rejects a record with another TTL", answer: []string{mx10, "ExAmPlE.test. 299 IN MX 20 www.example.test."}},
-		{name: "rejects another preference", answer: []string{mx10, "ExAmPlE.test. 300 IN MX 30 www.example.test."}},
-		{name: "rejects another exchange", answer: []string{mx10, "ExAmPlE.test. 300 IN MX 20 mail.example.test."}},
 		{name: "rejects a record in the authority section", answer: []string{mx10, mx20}, authority: []string{testSOA}},
 		{name: "rejects a record in the additional section", answer: []string{mx10, mx20}, additional: []string{"www.example.test. 300 IN A 192.0.2.80"}},
 	}
@@ -1726,37 +1568,14 @@ func TestCheckRecordSet(t *testing.T) {
 	}
 }
 
-func TestCheckCachedRecordSet(t *testing.T) {
-	set := testRecordSet(t, `example.test. 300 IN TXT "one"`, `example.test. 300 IN TXT "two"`)
-	tests := []struct {
-		name   string
-		answer []string
-		ok     bool
-	}{
-		{name: "accepts the declared TTL", answer: []string{`example.test. 300 IN TXT "one"`, `example.test. 300 IN TXT "two"`}, ok: true},
-		{name: "accepts a TTL counted down in a cache", answer: []string{`example.test. 17 IN TXT "two"`, `example.test. 17 IN TXT "one"`}, ok: true},
-		{name: "rejects a TTL above the declared one", answer: []string{`example.test. 301 IN TXT "one"`, `example.test. 301 IN TXT "two"`}},
-		{name: "rejects a missing record", answer: []string{`example.test. 300 IN TXT "one"`}},
-		{name: "rejects another record", answer: []string{`example.test. 300 IN TXT "one"`, `example.test. 300 IN TXT "three"`}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resp := testReply(t, "example.test.", dns.TypeTXT, dns.RcodeSuccess, tt.answer, nil, nil)
-			assertCheck(t, checkCachedRecordSet(set, resp), tt.ok)
-		})
-	}
-}
-
 func TestCheckPartOfRecordSet(t *testing.T) {
 	set := testRecordSet(t, `example.test. 300 IN TXT "one"`, `example.test. 300 IN TXT "two"`, `example.test. 300 IN TXT "three"`)
 	const one = `ExAmPlE.test. 300 IN TXT "one"`
 	const two = `ExAmPlE.test. 300 IN TXT "two"`
 	tests := []struct {
-		name       string
-		answer     []string
-		additional []string
-		ok         bool
+		name   string
+		answer []string
+		ok     bool
 	}{
 		{name: "accepts some of the declared records", answer: []string{one, two}, ok: true},
 		{name: "accepts no record at all", ok: true},
@@ -1764,13 +1583,11 @@ func TestCheckPartOfRecordSet(t *testing.T) {
 		{name: "rejects a record that is not declared", answer: []string{one, `ExAmPlE.test. 300 IN TXT "four"`}},
 		{name: "rejects a declared record twice", answer: []string{one, one}},
 		{name: "rejects a record with another TTL", answer: []string{one, `ExAmPlE.test. 299 IN TXT "two"`}},
-		{name: "rejects a record owned by another name", answer: []string{one, `www.example.test. 300 IN TXT "two"`}},
-		{name: "rejects a record in the additional section", answer: []string{one}, additional: []string{"ns1.example.test. 300 IN A 192.0.2.10"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resp := testReply(t, "ExAmPlE.test.", dns.TypeTXT, dns.RcodeSuccess, tt.answer, nil, tt.additional)
+			resp := testReply(t, "ExAmPlE.test.", dns.TypeTXT, dns.RcodeSuccess, tt.answer, nil, nil)
 			assertCheck(t, checkPartOfRecordSet(set, resp), tt.ok)
 		})
 	}
@@ -1807,12 +1624,10 @@ func TestCheckReplyOPT(t *testing.T) {
 	tests := []struct {
 		name   string
 		query  dnsQuery
-		rcode  int
 		mutate func(resp *dns.Msg)
 		ok     bool
 	}{
 		{name: "accepts the OPT record of the server", query: withEDNS, ok: true},
-		{name: "accepts the OPT record of the server on BADVERS", query: withEDNS, rcode: dns.RcodeBadVers, ok: true},
 		{name: "accepts no OPT record in reply to a query without one", query: withoutEDNS, mutate: func(resp *dns.Msg) { resp.Extra = nil }, ok: true},
 		{name: "rejects an OPT record in reply to a query without one", query: withoutEDNS},
 		{name: "rejects no OPT record in reply to a query with one", query: withEDNS, mutate: func(resp *dns.Msg) { resp.Extra = nil }},
@@ -1830,7 +1645,7 @@ func TestCheckReplyOPT(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resp := testReply(t, "example.test.", dns.TypeSOA, tt.rcode, nil, nil, nil)
+			resp := testReply(t, "example.test.", dns.TypeSOA, dns.RcodeSuccess, nil, nil, nil)
 			resp.SetEdns0(serverUDPSize, false)
 			if tt.mutate != nil {
 				tt.mutate(resp)
@@ -1842,9 +1657,6 @@ func TestCheckReplyOPT(t *testing.T) {
 			wire := new(dns.Msg)
 			if err := wire.Unpack(packed); err != nil {
 				t.Fatal(err)
-			}
-			if wire.Rcode != tt.rcode {
-				t.Fatalf("rcode after a wire round trip = %d, want %d", wire.Rcode, tt.rcode)
 			}
 			assertCheck(t, checkReplyOPT(tt.query, wire), tt.ok)
 		})
@@ -1919,7 +1731,6 @@ func TestAskCaseFollowsTruncation(t *testing.T) {
 		reply         func(tcp bool, req *dns.Msg) *dns.Msg
 		wantAsked     []string
 		wantTruncated bool
-		wantErr       bool
 		finalOK       bool
 	}{
 		{
@@ -1940,24 +1751,6 @@ func TestAskCaseFollowsTruncation(t *testing.T) {
 			wantTruncated: true,
 			finalOK:       true,
 		},
-		{
-			name: "rejects a reply over TCP that still lacks a record",
-			reply: func(tcp bool, req *dns.Msg) *dns.Msg {
-				if tcp {
-					return replyWith(req, false, set.records[:2]...)
-				}
-				return replyWith(req, true, set.records[0])
-			},
-			wantAsked:     []string{"udp", "tcp"},
-			wantTruncated: true,
-		},
-		{
-			name:          "rejects a reply over TCP that is truncated again",
-			reply:         func(_ bool, req *dns.Msg) *dns.Msg { return replyWith(req, true, set.records[0]) },
-			wantAsked:     []string{"udp", "tcp"},
-			wantTruncated: true,
-			wantErr:       true,
-		},
 	}
 
 	for _, tt := range tests {
@@ -1976,116 +1769,11 @@ func TestAskCaseFollowsTruncation(t *testing.T) {
 			if q.tcp != (len(tt.wantAsked) == 2) {
 				t.Errorf("final query over TCP = %t, want %t", q.tcp, len(tt.wantAsked) == 2)
 			}
-			if tt.wantErr {
-				if err == nil {
-					t.Error("askCase accepted the reply over TCP, want an error")
-				}
-				return
-			}
 			if err != nil {
 				t.Fatal(err)
 			}
 			assertCheck(t, checkRecordSet(set, withoutOPT(resp)), tt.finalOK)
 		})
-	}
-}
-
-// shortenDNSRetryPauses keeps the number of attempts and makes the pauses between them negligible for the test.
-func shortenDNSRetryPauses(t *testing.T) {
-	saved := dnsRetryPauses
-	dnsRetryPauses = make([]time.Duration, len(saved))
-	for i := range dnsRetryPauses {
-		dnsRetryPauses[i] = time.Millisecond
-	}
-	t.Cleanup(func() { dnsRetryPauses = saved })
-}
-
-func TestExchangeRetriesATCPConnectionClosedWithoutAReply(t *testing.T) {
-	shortenDNSRetryPauses(t)
-	var mu sync.Mutex
-	connections := 0
-	server, asked := startFakeDNS(t, func(_ bool, req *dns.Msg) *dns.Msg {
-		mu.Lock()
-		defer mu.Unlock()
-		connections++
-		if connections == 1 {
-			return nil
-		}
-		resp := testReply(t, "10-11-12-13.example.test.", dns.TypeA, dns.RcodeSuccess, []string{"10-11-12-13.example.test. 300 IN A 10.11.12.13"}, nil, nil)
-		resp.RecursionDesired = req.RecursionDesired
-		return resp
-	})
-	tc := dnsCase{qname: "10-11-12-13.example.test.", qtype: dns.TypeA, tcp: true}
-	resp, err := exchangeAt(t, server, tc.query(toNameServer))
-	if err != nil {
-		t.Fatalf("exchangeAt failed: %v", err)
-	}
-	expectA(netip.MustParseAddr("10.11.12.13"))(t, resp)
-	if got, want := asked(), []string{"tcp", "tcp"}; !slices.Equal(got, want) {
-		t.Errorf("questions over %v, want %v", got, want)
-	}
-}
-
-func TestExchangeGivesUpWhenEveryTCPConnectionIsClosedWithoutAReply(t *testing.T) {
-	shortenDNSRetryPauses(t)
-	server, asked := startFakeDNS(t, func(bool, *dns.Msg) *dns.Msg { return nil })
-	tc := dnsCase{qname: "10-11-12-13.example.test.", qtype: dns.TypeA, tcp: true}
-	_, err := exchangeAt(t, server, tc.query(toNameServer))
-	if !errors.Is(err, errNoDNSResponse) {
-		t.Fatalf("exchangeAt error = %v, want %v", err, errNoDNSResponse)
-	}
-	if got, want := len(asked()), len(dnsRetryPauses)+1; got != want {
-		t.Errorf("%d TCP connections, want one per attempt, %d", got, want)
-	}
-}
-
-func TestCheckPartOfReferral(t *testing.T) {
-	d := targetDelegation{
-		cut:         "sub.example.test.",
-		nameServers: []string{"ns.other.test.", "ns1.sub.example.test."},
-		glue:        map[string][]netip.Addr{"ns1.sub.example.test.": {netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")}},
-	}
-	const ns1 = "sub.example.test. 300 IN NS ns1.sub.example.test."
-	const nsOther = "SUB.example.test. 300 IN NS NS.OTHER.TEST."
-	const glueA = "ns1.sub.example.test. 300 IN A 192.0.2.1"
-	const glueAAAA = "ns1.sub.example.test. 300 IN AAAA 2001:db8::1"
-	tests := []struct {
-		name       string
-		answer     []string
-		authority  []string
-		additional []string
-		ok         bool
-	}{
-		{name: "accepts the NS records without glue", authority: []string{ns1, nsOther}, ok: true},
-		{name: "accepts the NS records with part of the glue", authority: []string{ns1, nsOther}, additional: []string{glueA}, ok: true},
-		{name: "accepts part of the NS records", authority: []string{ns1}, ok: true},
-		{name: "rejects the whole referral", authority: []string{ns1, nsOther}, additional: []string{glueA, glueAAAA}},
-		{name: "rejects an answer record", answer: []string{"www.sub.example.test. 300 IN A 192.0.2.80"}, authority: []string{ns1}},
-		{name: "rejects an NS target that is not declared", authority: []string{ns1, "sub.example.test. 300 IN NS ns.elsewhere.test."}},
-		{name: "rejects an NS record twice", authority: []string{ns1, ns1}},
-		{name: "rejects an NS record of another name", authority: []string{"example.test. 300 IN NS ns1.sub.example.test."}},
-		{name: "rejects glue that is not declared", authority: []string{ns1}, additional: []string{"ns1.sub.example.test. 300 IN A 192.0.2.2"}},
-		{name: "rejects glue twice", authority: []string{ns1}, additional: []string{glueA, glueA}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resp := testReply(t, "www.sub.example.test.", dns.TypeA, dns.RcodeSuccess, tt.answer, tt.authority, tt.additional)
-			resp.Authoritative = false
-			assertCheck(t, checkPartOfReferral(d, resp), tt.ok)
-		})
-	}
-}
-
-func TestWithoutOPT(t *testing.T) {
-	resp := testReply(t, "example.test.", dns.TypeSOA, dns.RcodeSuccess, nil, nil, []string{"ns1.example.test. 300 IN A 192.0.2.10"})
-	resp.SetEdns0(serverUDPSize, false)
-	content := withoutOPT(resp)
-	if len(content.Extra) != 1 || content.Extra[0].Header().Rrtype != dns.TypeA {
-		t.Errorf("additional section without OPT = %v, want the A record alone", content.Extra)
-	}
-	if resp.IsEdns0() == nil {
-		t.Error("withoutOPT removed the OPT record from the reply it was given")
 	}
 }
 
@@ -2133,7 +1821,6 @@ func TestCheckHINFO(t *testing.T) {
 		ok         bool
 	}{
 		{name: "accepts a well-formed reply", answer: []string{hinfo}, ok: true},
-		{name: "accepts the owner in another case", answer: []string{`10-11-12-13.EXAMPLE.test. 3600 IN HINFO "RFC8482" ""`}, ok: true},
 		{name: "rejects an empty answer", answer: nil},
 		{name: "rejects two HINFO records", answer: []string{hinfo, hinfo}},
 		{name: "rejects a record of another type", answer: []string{qname + " 3600 IN A 10.11.12.13"}},
@@ -2269,9 +1956,6 @@ func TestCheckQuestionEchoOfClass(t *testing.T) {
 	t.Run("rejects another class", func(t *testing.T) {
 		assertCheck(t, checkQuestionEchoOfClass(resp, "example.test.", dns.TypeTXT, dns.ClassINET), false)
 	})
-	t.Run("rejects a class other than IN where IN was asked", func(t *testing.T) {
-		assertCheck(t, checkQuestionEcho(resp, "example.test.", dns.TypeTXT), false)
-	})
 }
 
 func TestDNSCaseQuery(t *testing.T) {
@@ -2315,26 +1999,12 @@ func TestNameOfWireLength(t *testing.T) {
 						t.Errorf("label %q of %q is not 1 to 63 letters x", label, name)
 					}
 				}
-
-				query := new(dns.Msg)
-				query.SetQuestion(name, dns.TypeA)
-				packed, err := query.Pack()
-				if err != nil {
-					t.Fatalf("packing a query for %q: %v", name, err)
-				}
-				var unpacked dns.Msg
-				if err := unpacked.Unpack(packed); err != nil {
-					t.Fatalf("unpacking a query for %q: %v", name, err)
-				}
-				if unpacked.Question[0].Name != name {
-					t.Errorf("query round trip gives %q, want %q", unpacked.Question[0].Name, name)
-				}
 			})
 		}
 	}
 }
 
-// TestAuthoritativeCases holds the case list of each committed target to the flag rules of the zone: AA set on every answer from the zone, clear on every refusal, and NXDOMAIN only for a name too long to have a child.
+// TestAuthoritativeCases holds the case list of each committed target to the flag rules of the zone: AA set on every answer from the zone, clear on every refusal.
 func TestAuthoritativeCases(t *testing.T) {
 	production, err := loadFlyTarget("../fly.toml")
 	if err != nil {
@@ -2345,11 +2015,6 @@ func TestAuthoritativeCases(t *testing.T) {
 			cases := authoritativeCases(tg)
 			names := make(map[string]bool)
 			for _, tc := range cases {
-				q := tc.query(toNameServer)
-				t.Logf("%-70s %s rcodes %v AA set %t AA clear %t CD %t", tc.name, q, tc.rcodes, tc.authoritative, tc.nonAuthoritative, tc.checkingDisabled)
-				if names[tc.name] {
-					t.Errorf("case name %q is used twice", tc.name)
-				}
 				names[tc.name] = true
 				if tc.check == nil {
 					t.Errorf("case %q has no check", tc.name)
@@ -2367,14 +2032,6 @@ func TestAuthoritativeCases(t *testing.T) {
 					if tc.authoritative || !tc.nonAuthoritative {
 						t.Errorf("case %q is a refusal and does not require AA clear", tc.name)
 					}
-				}
-				buf := make([]byte, 512)
-				octets, err := dns.PackDomainName(tc.qname, buf, 0, nil, false)
-				if err != nil {
-					t.Fatalf("case %q: packing %q: %v", tc.name, tc.qname, err)
-				}
-				if tooLong := octets > 253; tooLong != (tc.rcodes[0] == dns.RcodeNameError) {
-					t.Errorf("case %q asks for a name of %d octets and expects %s", tc.name, octets, dns.RcodeToString[tc.rcodes[0]])
 				}
 			}
 

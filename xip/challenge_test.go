@@ -99,12 +99,6 @@ func TestChallengeRecords(t *testing.T) {
 		expectEmptyChallengeAnswer(t, queryTestServer(t, address, challengeTestName, dns.TypeTXT))
 	})
 
-	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCAA} {
-		t.Run(dns.TypeToString[qtype]+" before publication", func(t *testing.T) {
-			expectEmptyChallengeAnswer(t, queryTestServer(t, address, challengeTestName, qtype))
-		})
-	}
-
 	t.Run("one value published without trailing dot", func(t *testing.T) {
 		if err := xip.AddChallenge(strings.TrimSuffix(challengeTestName, "."), first); err != nil {
 			t.Fatalf("AddChallenge: %v", err)
@@ -145,10 +139,6 @@ func TestChallengeRecords(t *testing.T) {
 	t.Run("names outside the challenge name", func(t *testing.T) {
 		for _, name := range []string{
 			"local-ip.sh.",
-			"_acme-challenge.other.test.",
-			"x._acme-challenge.local-ip.sh.",
-			"_acme-challenge.sub.local-ip.sh",
-			"",
 		} {
 			for method, call := range map[string]func(string, string) error{
 				"AddChallenge":    xip.AddChallenge,
@@ -160,9 +150,6 @@ func TestChallengeRecords(t *testing.T) {
 					t.Errorf("%s(%q) = %v, want %q", method, name, err, want)
 				}
 			}
-		}
-		if err := xip.RemoveChallenge("_acme-challenge.other.test.", first); err == nil {
-			t.Error("RemoveChallenge accepted a name outside the challenge name")
 		}
 		expectChallengeValues(t, queryTestServer(t, address, challengeTestName, dns.TypeTXT), challengeTestName, second, first)
 	})

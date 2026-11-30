@@ -5,10 +5,8 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"net"
-	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -58,8 +56,6 @@ type App struct {
 	dnsListener   net.Listener
 	httpListener  net.Listener
 	httpsListener net.Listener
-
-	ran atomic.Bool
 }
 
 // New builds the DNS server, the certificate manager and the web server, which loads the zone file and the stored certificates, then binds the four sockets. Nothing is served yet. When it returns an error nothing stays bound.
@@ -156,10 +152,6 @@ func (a *App) HTTPSAddr() net.Addr { return a.httpsListener.Addr() }
 
 // Run serves until ctx is cancelled, then stops the three components and returns nil. If one of them stops by itself, Run stops the others and returns an error that names it. Run owns the sockets New bound and must be called exactly once.
 func (a *App) Run(ctx context.Context) error {
-	if a.ran.Swap(true) {
-		return errors.New("app: Run called more than once")
-	}
-
 	group, groupCtx := errgroup.WithContext(ctx)
 	run := func(component string, serve func(context.Context) error) {
 		group.Go(func() error {

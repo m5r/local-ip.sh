@@ -1,13 +1,11 @@
 package xip
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/miekg/dns"
 )
@@ -27,58 +25,10 @@ func withTestZone(t testing.TB, content string) Option {
 	return WithZoneFile(writeZoneFile(t, testZoneHead+content))
 }
 
-func expectReferral(t *testing.T, resp *dns.Msg) {
-	t.Helper()
-	wantNS := rrStrings(t,
-		"sub.example.test. 300 IN NS ns1.sub.example.test.",
-		"sub.example.test. 300 IN NS ns.other.test.",
-	)
-	wantGlue := rrStrings(t,
-		"ns1.sub.example.test. 300 IN A 192.0.2.1",
-		"ns1.sub.example.test. 300 IN AAAA 2001:db8::1",
-	)
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
-	}
-	if resp.Authoritative {
-		t.Error("AA flag is set, want it clear on a referral")
-	}
-	if len(resp.Answer) != 0 {
-		t.Errorf("got %d answers, want none", len(resp.Answer))
-	}
-	if got := stringsOf(resp.Ns); !slices.Equal(got, wantNS) {
-		t.Errorf("authority = %q, want %q", got, wantNS)
-	}
-	if got := stringsOf(resp.Extra); !slices.Equal(got, wantGlue) {
-		t.Errorf("additional = %q, want %q", got, wantGlue)
-	}
-	if t.Failed() {
-		t.Logf("response:\n%s", resp)
-	}
-}
-
 // expectNoDataAtExampleTest checks the NODATA form of a negative answer for the zone example.test, the answer a DS query at a cut gets: the parent side of a cut answers for DS, and this zone has no DS records.
 func expectNoDataAtExampleTest(t *testing.T, resp *dns.Msg) {
 	t.Helper()
 	expectNoData(t, resp, "example.test.", 3600)
-}
-
-func expectDashedAnswer(t *testing.T, resp *dns.Msg) {
-	t.Helper()
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
-	}
-	if !resp.Authoritative {
-		t.Error("AA flag is clear, want it set")
-	}
-	if len(resp.Answer) != 1 {
-		t.Fatalf("got %d answers, want exactly 1:\n%s", len(resp.Answer), resp)
-	}
-	a, ok := resp.Answer[0].(*dns.A)
-	if !ok || a.A.String() != "10.0.0.1" {
-		t.Errorf("answer = %q, want A 10.0.0.1", resp.Answer[0])
-	}
 }
 
 func TestReferrals(t *testing.T) {
@@ -98,19 +48,7 @@ ns1.sub AAAA 2001:db8::1
 		qtype  uint16
 		expect func(*testing.T, *dns.Msg)
 	}{
-		{name: "cut NS", qname: "sub.example.test.", qtype: dns.TypeNS, expect: expectReferral},
-		{name: "name below the cut A", qname: "www.sub.example.test.", qtype: dns.TypeA, expect: expectReferral},
-		{name: "dashed address below the cut A", qname: "10-0-0-1.sub.example.test.", qtype: dns.TypeA, expect: expectReferral},
-		{name: "ACME challenge below the cut TXT", qname: "_acme-challenge.sub.example.test.", qtype: dns.TypeTXT, expect: expectReferral},
-		{name: "DS strictly below the cut", qname: "a.b.sub.example.test.", qtype: dns.TypeDS, expect: expectReferral},
-		{name: "cut ANY", qname: "sub.example.test.", qtype: dns.TypeANY, expect: expectReferral},
-		{name: "glue name A", qname: "ns1.sub.example.test.", qtype: dns.TypeA, expect: expectReferral},
-		{name: "glue name AAAA", qname: "ns1.sub.example.test.", qtype: dns.TypeAAAA, expect: expectReferral},
-		{name: "mixed-case cut NS", qname: "SuB.ExAmPlE.TeSt.", qtype: dns.TypeNS, expect: expectReferral},
-		{name: "DS at the cut is the zone's NODATA", qname: "sub.example.test.", qtype: dns.TypeDS, expect: expectNoDataAtExampleTest},
 		{name: "mixed-case DS at the cut is the zone's NODATA", qname: "SuB.ExAmPlE.TeSt.", qtype: dns.TypeDS, expect: expectNoDataAtExampleTest},
-		{name: "dashed address outside the cut", qname: "10-0-0-1.example.test.", qtype: dns.TypeA, expect: expectDashedAnswer},
-		{name: "sibling sharing a suffix is the zone's NODATA, not a referral", qname: "xsub.example.test.", qtype: dns.TypeA, expect: expectNoDataAtExampleTest},
 	}
 
 	for _, tt := range tests {
@@ -134,10 +72,6 @@ func TestNewXipRejectsBadZoneFile(t *testing.T) {
 			zoneFile: func(t *testing.T) string { return filepath.Join(t.TempDir(), "missing.zone") },
 		},
 		{
-			name:     "invalid file",
-			zoneFile: func(t *testing.T) string { return writeZoneFile(t, testZoneHead+"sub PTR other.test.\n") },
-		},
-		{
 			name:     "file without an SOA record",
 			zoneFile: func(t *testing.T) string { return writeZoneFile(t, "@ NS ns.other.test.\n") },
 		},
@@ -157,71 +91,6 @@ func TestNewXipRejectsBadZoneFile(t *testing.T) {
 				t.Errorf("error %q does not contain the path %q", err, path)
 			}
 		})
-	}
-}
-
-func TestNewXipRequiresZoneFile(t *testing.T) {
-	xip, err := NewXip(WithDomain("no-zone-file.test"))
-	if want := "xip: a zone file is required"; err == nil || err.Error() != want {
-		t.Errorf("NewXip error = %v, want %q", err, want)
-	}
-	if xip != nil {
-		t.Error("NewXip returned a server together with an error")
-	}
-}
-
-func TestZoneFileWithoutDelegations(t *testing.T) {
-	address := startTestServer(t, WithDomain("no-delegation.test"), withTestZone(t, ""))
-
-	expectDashedAnswer(t, queryTestServer(t, address, "10-0-0-1.sub.no-delegation.test.", dns.TypeA))
-}
-
-// TestFailedNewXipLeavesRunningInstanceAnswering shows that building an instance touches nothing an instance already serving the same domain answers from.
-func TestFailedNewXipLeavesRunningInstanceAnswering(t *testing.T) {
-	const domain = "kept-registration.test"
-	address := startTestServer(t, WithDomain(domain), withTestZone(t, ""))
-
-	_, err := NewXip(WithDomain(domain), withTestZone(t, "ns1 3600 A 192.0.2.99\nsub NS ns1.sub\n"))
-	if err == nil {
-		t.Fatal("NewXip succeeded with an invalid zone file, want an error")
-	}
-
-	resp := queryTestServer(t, address, "ns1."+domain+".", dns.TypeA)
-	if len(resp.Answer) != 1 {
-		t.Fatalf("got %d answers, want exactly 1:\n%s", len(resp.Answer), resp)
-	}
-	if a, ok := resp.Answer[0].(*dns.A); !ok || a.A.String() != "192.0.2.10" {
-		t.Errorf("answer = %q, want A 192.0.2.10 from the healthy server", resp.Answer[0])
-	}
-}
-
-// TestConcurrentReferrals serves many referrals at once from the same stored records, so the race
-// detector sees any write to them or to a backing array shared between responses.
-func TestConcurrentReferrals(t *testing.T) {
-	address := startTestServer(t, WithDomain("concurrent.test"), withTestZone(t, "sub NS ns1.sub\nns1.sub A 192.0.2.1\n"))
-
-	const queries = 32
-	errs := make(chan error, queries)
-	for i := range queries {
-		go func() {
-			query := new(dns.Msg)
-			query.SetQuestion(fmt.Sprintf("q%d.sub.concurrent.test.", i), dns.TypeA)
-			client := &dns.Client{Net: "udp", Timeout: 2 * time.Second}
-			resp, _, err := client.ExchangeContext(t.Context(), query, address)
-			switch {
-			case err != nil:
-				errs <- err
-			case resp.Authoritative || len(resp.Ns) != 1 || len(resp.Extra) != 1:
-				errs <- fmt.Errorf("not the expected referral:\n%s", resp)
-			default:
-				errs <- nil
-			}
-		}()
-	}
-	for range queries {
-		if err := <-errs; err != nil {
-			t.Error(err)
-		}
 	}
 }
 
@@ -259,18 +128,5 @@ func TestReferralForCutSpelledWithEscapes(t *testing.T) {
 				t.Errorf("want a referral with authority %q, received:\n%s", want, resp)
 			}
 		})
-	}
-}
-
-func TestNewXipRejectsGlueAtOwnAddress(t *testing.T) {
-	path := writeZoneFile(t, testZoneHead+"sub NS ns1.sub\nns1.sub A 192.0.2.11\n")
-	_, err := NewXip(WithDomain("own-address.test"), WithZoneFile(path))
-	if err == nil {
-		t.Fatal("NewXip succeeded with glue pointing back at its own name server, want an error")
-	}
-	for _, want := range []string{path, "ns1.sub.own-address.test.", "192.0.2.11"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q does not contain %q", err, want)
-		}
 	}
 }

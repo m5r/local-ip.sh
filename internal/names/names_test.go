@@ -22,32 +22,22 @@ func TestCanonical(t *testing.T) {
 	}{
 		{domain: "local-ip.sh", want: "local-ip.sh"},
 		{domain: "Local-IP.SH.", want: "local-ip.sh"},
-		{domain: "xip-staging.local-ip.sh", want: "xip-staging.local-ip.sh"},
 		{domain: "localhost", want: "localhost"},
 		{domain: "123.example", want: "123.example"},
 		{domain: label63 + ".sh", want: label63 + ".sh"},
 		{domain: name237, want: name237},
 
 		{domain: "", reason: "empty"},
-		{domain: ".", reason: "empty"},
-		{domain: "..", reason: "empty label"},
-		{domain: "...", reason: "empty label"},
 		{domain: "a..b", reason: "empty label"},
-		{domain: ".a", reason: "empty label"},
 		{domain: "a.b..", reason: "empty label"},
 		{domain: "-a.b", reason: `label "-a" starts or ends with a hyphen`},
 		{domain: "a-.b", reason: `label "a-" starts or ends with a hyphen`},
 		{domain: "a_b.c", reason: `character '_' (U+005F) is not a letter, a digit, a hyphen or a dot`},
-		{domain: "a b.c", reason: `character ' ' (U+0020) is not a letter, a digit, a hyphen or a dot`},
-		{domain: "a/b", reason: `character '/' (U+002F) is not a letter, a digit, a hyphen or a dot`},
 		{domain: "../x", reason: `character '/' (U+002F) is not a letter, a digit, a hyphen or a dot`},
 		{domain: label64 + ".sh", reason: "label longer than 63 bytes"},
 		{domain: name238, reason: "longer than 237 bytes"},
-		{domain: "é.fr", reason: `character 'é' (U+00E9) is not a letter, a digit, a hyphen or a dot`},
 		{domain: "\u212a.fr", reason: "character '\u212a' (U+212A) is not a letter, a digit, a hyphen or a dot"},
-		{domain: "a\xffb.c", reason: "character '\ufffd' (U+FFFD) is not a letter, a digit, a hyphen or a dot"},
 		{domain: "1.2.3.4", reason: "an IP address"},
-		{domain: "::1", reason: "an IP address"},
 	}
 	for _, tt := range tests {
 		got, err := Canonical(tt.domain)

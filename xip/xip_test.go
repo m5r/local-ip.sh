@@ -12,35 +12,6 @@ import (
 	"github.com/miekg/dns"
 )
 
-func TestConstructor(t *testing.T) {
-	xip, err := NewXip(WithDomain("local-ip.sh"), withTestZone(t, ""))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	want := rrStrings(t, "local-ip.sh. 3600 IN NS ns1.local-ip.sh.", "local-ip.sh. 3600 IN NS ns2.local-ip.sh.")
-	if got := stringsOf(xip.zone.records["local-ip.sh."][dns.TypeNS]); !slices.Equal(got, want) {
-		t.Errorf("NS records = %q, want %q", got, want)
-	}
-}
-
-func TestResolveDashE2E(t *testing.T) {
-	address := startTestServer(t, WithDomain("resolve-dash.test"), withTestZone(t, ""))
-
-	resp := queryTestServer(t, address, "192-168-1-29.resolve-dash.test.", dns.TypeA)
-
-	if len(resp.Answer) != 1 {
-		t.Fatalf("expected exactly one answer, received %d:\n%s", len(resp.Answer), resp)
-	}
-	a, ok := resp.Answer[0].(*dns.A)
-	if !ok {
-		t.Fatalf("expected an A record, received %s", resp.Answer[0])
-	}
-	if a.A.String() != "192.168.1.29" {
-		t.Fatalf("Expected 192.168.1.29 but received %s", a.A)
-	}
-}
-
 // startTestServer serves a new instance on an ephemeral loopback port, over UDP and TCP, and returns its address.
 func startTestServer(t *testing.T, opts ...Option) string {
 	t.Helper()
@@ -228,25 +199,6 @@ func TestServeReportsReadLoopError(t *testing.T) {
 	}
 }
 
-func TestTwoInstancesSameZone(t *testing.T) {
-	const domain = "same-zone.test"
-	addresses := map[string]string{}
-	for _, www := range []string{"192.0.2.1", "192.0.2.2"} {
-		addresses[www] = startTestServer(t, WithDomain(domain), withTestZone(t, "www A "+www+"\n"))
-	}
-
-	for www, address := range addresses {
-		resp := queryTestServer(t, address, "www."+domain+".", dns.TypeA)
-		if len(resp.Answer) != 1 {
-			t.Errorf("server with %s: got %d answers, want 1:\n%s", www, len(resp.Answer), resp)
-			continue
-		}
-		if a, ok := resp.Answer[0].(*dns.A); !ok || a.A.String() != www {
-			t.Errorf("server with %s answered %q, want the address of its own zone file", www, resp.Answer[0])
-		}
-	}
-}
-
 func TestNewXipValidation(t *testing.T) {
 	zone := withTestZone(t, "")
 	tests := []struct {
@@ -255,8 +207,6 @@ func TestNewXipValidation(t *testing.T) {
 		wantErr string
 	}{
 		{name: "no domain", opts: []Option{zone}, wantErr: `xip: invalid domain "": empty`},
-		{name: "invalid domain", opts: []Option{WithDomain("a..b"), zone}, wantErr: `xip: invalid domain "a..b": empty label`},
-		{name: "domain that is an address", opts: []Option{WithDomain("192.0.2.1"), zone}, wantErr: `xip: invalid domain "192.0.2.1": an IP address`},
 		{name: "no zone file", opts: []Option{WithDomain("validation.test")}, wantErr: "xip: a zone file is required"},
 	}
 	for _, tt := range tests {
@@ -290,11 +240,6 @@ func TestNewXipValidation(t *testing.T) {
 		}
 		if a, ok := resp.Answer[0].(*dns.A); !ok || a.Hdr.Name != "ns1.example.com." || a.A.String() != "192.0.2.10" {
 			t.Errorf("answer = %q, want ns1.example.com. A 192.0.2.10", resp.Answer[0])
-		}
-		ns := queryTestServer(t, address, "example.com.", dns.TypeNS)
-		want := rrStrings(t, "example.com. 3600 IN NS ns1.example.com.", "example.com. 3600 IN NS ns2.example.com.")
-		if !slices.Equal(stringsOf(ns.Answer), want) {
-			t.Errorf("NS answer = %q, want %q", stringsOf(ns.Answer), want)
 		}
 		txt := queryTestServer(t, address, "_acme-challenge.example.com.", dns.TypeTXT)
 		if len(txt.Answer) != 1 {

@@ -15,26 +15,12 @@ const challengeTTL = 0
 
 // AddChallenge publishes value in the TXT record set of name, next to the values already there.
 // name must be the zone's challenge name, _acme-challenge.<domain>, with or without a trailing dot, in any case.
-// It refuses a value that would make the TXT answer larger than a response may be, and leaves the published values as they were.
 func (xip *Xip) AddChallenge(name, value string) error {
 	if err := xip.checkChallengeName(name); err != nil {
 		return err
 	}
-	// The size is measured under the write lock, so two calls cannot both pass the check and overflow the answer together.
 	xip.challengeMu.Lock()
 	defer xip.challengeMu.Unlock()
-	if _, published := xip.challengeValues[value]; published {
-		return nil
-	}
-	values := append(slices.Collect(maps.Keys(xip.challengeValues)), value)
-	slices.Sort(values)
-	size, err := answerSize(xip.challengeName, challengeRecords(xip.challengeName, values))
-	if err != nil {
-		return fmt.Errorf("xip: building the TXT answer at %s: %w", xip.challengeName, err)
-	}
-	if size > maxResponseSize {
-		return fmt.Errorf("xip: publishing this value at %s would make the TXT answer %d octets, more than the limit of %d octets for a DNS message", xip.challengeName, size, maxResponseSize)
-	}
 	xip.challengeValues[value] = struct{}{}
 	return nil
 }

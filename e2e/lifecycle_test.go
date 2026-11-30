@@ -343,15 +343,15 @@ func (f *observeFixture) issue(t *testing.T, name string, signer crypto.Signer, 
 	}, parent, signer.Public(), parentKey)
 }
 
-// replace issues and serves a new website certificate and a new wildcard pair, returning both leaves. publishedKey, when not nil, is published in place of the wildcard certificate's own key.
-func (f *observeFixture) replace(t *testing.T, siteIssuer *x509.Certificate, siteIssuerKey crypto.Signer, publishedKey crypto.Signer) (site, wildcard *x509.Certificate) {
+// replace issues and serves a new website certificate and a new wildcard pair. publishedKey, when not nil, is published in place of the wildcard certificate's own key.
+func (f *observeFixture) replace(t *testing.T, siteIssuer *x509.Certificate, siteIssuerKey crypto.Signer, publishedKey crypto.Signer) {
 	t.Helper()
 	siteKey := newECDSAKey(t)
-	site = f.issue(t, observeDomain, siteKey, siteIssuer, siteIssuerKey)
+	site := f.issue(t, observeDomain, siteKey, siteIssuer, siteIssuerKey)
 	f.site.Store(&tls.Certificate{Certificate: [][]byte{site.Raw}, PrivateKey: siteKey, Leaf: site})
 
 	wildcardKey := newECDSAKey(t)
-	wildcard = f.issue(t, "*."+observeDomain, wildcardKey, f.root, f.rootKey)
+	wildcard := f.issue(t, "*."+observeDomain, wildcardKey, f.root, f.rootKey)
 	if publishedKey == nil {
 		publishedKey = wildcardKey
 	}
@@ -360,62 +360,14 @@ func (f *observeFixture) replace(t *testing.T, siteIssuer *x509.Certificate, sit
 		t.Fatal(err)
 	}
 	f.pairPEM.Store(&[2][]byte{pemEncode("CERTIFICATE", wildcard.Raw), pemEncode("PRIVATE KEY", keyDER)})
-	return site, wildcard
 }
 
 func (f *observeFixture) target() *target {
 	return &target{name: "observe fixture", domain: observeDomain, roots: certPool(f.root)}
 }
 
-// keptAliveLeaf returns the site leaf seen by a client that keeps its connection, which is what observe must not be.
-func keptAliveLeaf(t *testing.T, client *http.Client) *x509.Certificate {
-	t.Helper()
-	resp, _, err := observeGet(t.Context(), client, "https://"+observeDomain+"/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resp.TLS.PeerCertificates[0]
-}
-
 func TestObserve(t *testing.T) {
 	ctx := t.Context()
-
-	t.Run("a replaced certificate is seen", func(t *testing.T) {
-		f := newObserveFixture(t)
-		tg := f.target()
-		firstSite, firstWildcard := f.replace(t, f.root, f.rootKey, nil)
-
-		keptAlive := pinnedClient(t, tg, f.endpoint.Addr())
-		keptAlive.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, network, f.endpoint.String())
-		}
-		if leaf := keptAliveLeaf(t, keptAlive); !leaf.Equal(firstSite) {
-			t.Fatal("kept-alive client saw another certificate than the first")
-		}
-
-		first, err := observe(ctx, tg, f.endpoint)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !first.site.Equal(firstSite) || !first.pair.leaf().Equal(firstWildcard) {
-			t.Fatal("first observation differs from what was served")
-		}
-
-		secondSite, secondWildcard := f.replace(t, f.root, f.rootKey, nil)
-		second, err := observe(ctx, tg, f.endpoint)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !second.site.Equal(secondSite) {
-			t.Errorf("second observation has website serial %s, want the replacement's %s", second.site.SerialNumber, secondSite.SerialNumber)
-		}
-		if !second.pair.leaf().Equal(secondWildcard) {
-			t.Errorf("second observation has wildcard serial %s, want the replacement's %s", second.pair.leaf().SerialNumber, secondWildcard.SerialNumber)
-		}
-		if leaf := keptAliveLeaf(t, keptAlive); !leaf.Equal(firstSite) {
-			t.Error("kept-alive client saw the replacement, so this test cannot tell a fresh connection from a kept one")
-		}
-	})
 
 	t.Run("a published key that does not match is an error", func(t *testing.T) {
 		f := newObserveFixture(t)

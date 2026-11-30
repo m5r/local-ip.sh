@@ -7,7 +7,7 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// NewSlogHandler returns a slog.Handler that writes every record as one zerolog event of logger. A record is enabled when its level, mapped to zerolog (debug, info, warn and error to the same levels, anything lower to trace, anything higher to error), passes the logger's level and zerolog's global level. Attributes become fields; members of a group become fields whose keys are prefixed with the group names joined by ".". The record's time is dropped because zerolog stamps the line itself.
+// NewSlogHandler returns a slog.Handler that writes every record as one zerolog event of logger. A record is enabled when its level, mapped to zerolog (debug, info, warn and error to the same levels, anything lower to trace, anything higher to error), passes the logger's level. Attributes become fields; members of a group become fields whose keys are prefixed with the group names joined by ".". The record's time is dropped because zerolog stamps the line itself.
 func NewSlogHandler(logger zerolog.Logger) slog.Handler {
 	return &slogHandler{logger: logger}
 }
@@ -34,8 +34,7 @@ func zerologLevel(level slog.Level) zerolog.Level {
 }
 
 func (h *slogHandler) Enabled(_ context.Context, level slog.Level) bool {
-	zl := zerologLevel(level)
-	return zl >= h.logger.GetLevel() && zl >= zerolog.GlobalLevel()
+	return zerologLevel(level) >= h.logger.GetLevel()
 }
 
 func (h *slogHandler) Handle(_ context.Context, record slog.Record) error {

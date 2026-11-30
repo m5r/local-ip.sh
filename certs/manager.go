@@ -385,9 +385,6 @@ func (m *Manager) order(ctx context.Context, c *certificateState, reason string)
 		if err != nil {
 			return err
 		}
-		if result == nil {
-			return errors.New("ordering a certificate: the authority returned nothing")
-		}
 		issued, err = newCertificate(result.keyPEM, result.chainPEM, c.names)
 		if err != nil {
 			return fmt.Errorf("accepting the issued certificate: %w", err)

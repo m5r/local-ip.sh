@@ -26,12 +26,8 @@ const (
 
 // pauseAfter is how long to wait after the nth consecutive failed order (n >= 1): 5, 10, 20, 40, 80, 160 minutes, then 6 hours.
 func pauseAfter(failures int) time.Duration {
-	switch {
-	case failures < 1:
-		return firstPause
-	case failures-1 > doublings:
+	if failures-1 > doublings {
 		return longestPause
-	default:
-		return firstPause << (failures - 1)
 	}
+	return firstPause << (failures - 1)
 }

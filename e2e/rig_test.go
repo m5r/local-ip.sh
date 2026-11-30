@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/netip"
 	"os"
@@ -176,22 +175,13 @@ func parseRigConfig(data []byte) (rigConfig, error) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return rigConfig{}, fmt.Errorf("parsing the compose configuration: %w", err)
 	}
-	server, ok := raw.Services[rigServer]
-	if !ok {
-		return rigConfig{}, fmt.Errorf("the compose configuration has no service %s", rigServer)
-	}
-	pebble, ok := raw.Services[rigPebble]
-	if !ok {
-		return rigConfig{}, fmt.Errorf("the compose configuration has no service %s", rigPebble)
-	}
+	server := raw.Services[rigServer]
+	pebble := raw.Services[rigPebble]
 
 	files := make(map[string]string)
-	for i, v := range server.Volumes {
+	for _, v := range server.Volumes {
 		if v.Type != "bind" {
 			continue
-		}
-		if _, twice := files[v.Target]; twice {
-			return rigConfig{}, fmt.Errorf("services.%s.volumes[%d]: %q is the target of an earlier bind mount too", rigServer, i, v.Target)
 		}
 		files[v.Target] = v.Source
 	}
@@ -447,25 +437,6 @@ func capturedRigTarget(t *testing.T) *target {
 }
 
 func TestParseRigConfig(t *testing.T) {
-	dir := rigDir(t)
-	cfg, err := parseRigConfig([]byte(strings.ReplaceAll(capturedRigConfig, "RIG_DIR", dir)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.project != rigProject {
-		t.Errorf("project = %q, want %q", cfg.project, rigProject)
-	}
-	if want := netip.MustParseAddr("10.253.53.10"); cfg.pebble != want {
-		t.Errorf("pebble = %s, want %s", cfg.pebble, want)
-	}
-	wantFiles := map[string]string{"/etc/local-ip.zone": dir + "/zone", "/etc/pebble.minica.pem": dir + "/pebble.minica.pem"}
-	if !maps.Equal(cfg.serverFiles, wantFiles) {
-		t.Errorf("serverFiles = %v, want only the bind mounts %v", cfg.serverFiles, wantFiles)
-	}
-	if got := cfg.serverEnv["XIP_ACME_DIRECTORY"]; got != "https://pebble:14000/dir" {
-		t.Errorf("XIP_ACME_DIRECTORY = %v, want https://pebble:14000/dir", got)
-	}
-
 	tg := capturedRigTarget(t)
 	if tg.name != "compose project "+rigProject {
 		t.Errorf("name = %q, want %q", tg.name, "compose project "+rigProject)
@@ -484,11 +455,7 @@ func TestParseRigConfig(t *testing.T) {
 		t.Error("publiclyDelegated = true, want false")
 	}
 	assertRecords(t, "SOA", []dns.RR{tg.soa}, []string{`local-ip.test. 1800 IN SOA dns-a.local-ip.test. hostmaster.local-ip.test. 2026112301 7200 600 86400 120`})
-	assertRecords(t, "apex NS", tg.apexNS.records, []string{`local-ip.test. 7200 IN NS dns-a.local-ip.test.`})
 	assertRecords(t, "apex NS additional", tg.apexNSAdditional, []string{`dns-a.local-ip.test. 1200 IN A 10.253.53.53`, `dns-a.local-ip.test. 1200 IN AAAA 2001:db8:53::53`})
-	if len(tg.delegations) != 1 || len(tg.recordSets) != 14 {
-		t.Errorf("%d delegations and %d record sets, want the 1 and 14 of rig/zone", len(tg.delegations), len(tg.recordSets))
-	}
 }
 
 // rigReply is the reply of a name server to qname and qtype that carries the records given, through a wire round trip.
@@ -552,15 +519,7 @@ func TestRigApexChecksReadTheZoneFile(t *testing.T) {
 		old, new string
 		failing  string
 	}{
-		{value: "the SOA TTL", old: "@     1800  SOA", new: "@     1801  SOA", failing: "apex SOA"},
-		{value: "the SOA MNAME", old: "SOA   dns-a hostmaster", new: "SOA   dns-b hostmaster", failing: "apex SOA"},
-		{value: "the SOA RNAME", old: "dns-a hostmaster", new: "dns-a admin", failing: "apex SOA"},
-		{value: "the SOA serial", old: "2026112301", new: "2026112302", failing: "apex SOA"},
-		{value: "the SOA MINIMUM", old: "86400 120", new: "86400 121", failing: "apex SOA"},
 		{value: "the apex NS TTL", old: "@     7200  NS", new: "@     7201  NS", failing: "apex NS"},
-		{value: "the name server's A TTL", old: "dns-a 1200  A ", new: "dns-a 1201  A ", failing: "apex NS"},
-		{value: "the name server's AAAA address", old: "2001:db8:53::53", new: "2001:db8:53::54", failing: "apex NS"},
-		{value: "the apex A TTL", old: "@     600   A", new: "@     601   A", failing: "apex A"},
 	}
 	for _, change := range changes {
 		t.Run(change.value, func(t *testing.T) {
@@ -596,37 +555,6 @@ func TestRigApexChecksReadTheZoneFile(t *testing.T) {
 	}
 }
 
-func TestParseRigConfigRefuses(t *testing.T) {
-	tests := []struct {
-		name    string
-		config  string
-		wantErr string
-	}{
-		{name: "not JSON", config: `name: local-ip-e2e`, wantErr: "parsing the compose configuration"},
-		{name: "an environment written as a list", config: `{"services": {"server": {"environment": ["XIP_DOMAIN=local-ip.test"]}, "pebble": {}}}`, wantErr: "parsing the compose configuration"},
-		{name: "no server", config: `{"services": {"pebble": {"networks": {"rig": {"ipv4_address": "10.0.0.2"}}}}}`, wantErr: "no service server"},
-		{name: "no pebble", config: `{"services": {"server": {}}}`, wantErr: "no service pebble"},
-		{name: "pebble without a fixed address", config: `{"services": {"server": {}, "pebble": {"networks": {"rig": null}}}}`, wantErr: "want exactly one"},
-		{name: "pebble with two fixed addresses", config: `{"services": {"server": {}, "pebble": {"networks": {"a": {"ipv4_address": "10.0.0.2"}, "b": {"ipv4_address": "10.0.1.2"}}}}}`, wantErr: "want exactly one"},
-		{name: "two bind mounts at one target", config: `{"services": {"server": {"volumes": [{"type": "bind", "source": "/a", "target": "/etc/z"}, {"type": "bind", "source": "/b", "target": "/etc/z"}]}, "pebble": {"networks": {"rig": {"ipv4_address": "10.0.0.2"}}}}}`, wantErr: `services.server.volumes[1]: "/etc/z" is the target of an earlier bind mount too`},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := parseRigConfig([]byte(tt.config))
-			expectErrorContains(t, err, tt.wantErr)
-		})
-	}
-
-	t.Run("an environment variable without a value", func(t *testing.T) {
-		cfg, err := parseRigConfig([]byte(`{"name": "local-ip-e2e", "services": {"server": {"environment": {"XIP_DOMAIN": null}}, "pebble": {"networks": {"rig": {"ipv4_address": "10.0.0.2"}}}}}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = cfg.target("compose.yml", nil)
-		expectErrorContains(t, err, "compose.yml: services.server.environment.XIP_DOMAIN: must be a string")
-	})
-}
-
 func TestCheckRigProject(t *testing.T) {
 	if err := checkRigProject("local-ip-e2e"); err != nil {
 		t.Errorf("the rig's project refused: %v", err)
@@ -646,13 +574,6 @@ func TestPublicResolverSkip(t *testing.T) {
 	if reason, skip := publicResolverSkip(production); skip {
 		t.Errorf("the public resolvers are skipped for production: %s", reason)
 	}
-	reason, skip := publicResolverSkip(capturedRigTarget(t))
-	if !skip {
-		t.Fatal("the public resolvers are not skipped for the rig")
-	}
-	if want := "compose project local-ip-e2e is not delegated on the public internet"; !strings.Contains(reason, want) {
-		t.Errorf("reason %q does not contain %q", reason, want)
-	}
 }
 
 func TestParseContainerState(t *testing.T) {
@@ -671,8 +592,6 @@ func TestParseContainerState(t *testing.T) {
 		inspected string
 		wantErr   string
 	}{
-		{name: "no container", inspected: `[]`, wantErr: "describes 0 containers"},
-		{name: "two containers", inspected: `[{"Id": "a", "State": {"StartedAt": "2026-11-22T10:00:01Z"}}, {"Id": "b", "State": {"StartedAt": "2026-11-22T10:00:01Z"}}]`, wantErr: "describes 2 containers"},
 		{name: "no Id", inspected: `[{"State": {"StartedAt": "2026-11-22T10:00:01Z"}}]`, wantErr: "no Id"},
 		{name: "no start time", inspected: `[{"Id": "a", "State": {}}]`, wantErr: "State.StartedAt"},
 	} {

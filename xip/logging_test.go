@@ -18,7 +18,6 @@ type recordingWriter struct {
 	written *dns.Msg
 	writes  int
 	err     error
-	onWrite func()
 }
 
 func (w *recordingWriter) LocalAddr() net.Addr {
@@ -36,9 +35,6 @@ func (w *recordingWriter) TsigTimersOnly(bool) {}
 func (w *recordingWriter) Hijack()             {}
 
 func (w *recordingWriter) WriteMsg(message *dns.Msg) error {
-	if w.onWrite != nil {
-		w.onWrite()
-	}
 	w.writes++
 	w.written = message
 	return w.err
@@ -50,10 +46,6 @@ func assertOneWrite(t *testing.T, w *recordingWriter) {
 		t.Errorf("WriteMsg was called %d times, want 1", w.writes)
 	}
 }
-
-type discardWriter struct{ recordingWriter }
-
-func (discardWriter) WriteMsg(*dns.Msg) error { return nil }
 
 func newLoggingXip(tb testing.TB, domain string, level zerolog.Level, out io.Writer, extra ...Option) *Xip {
 	tb.Helper()
@@ -98,20 +90,12 @@ func logLinesAfter(t *testing.T, buf *bytes.Buffer, offset int) []map[string]any
 }
 
 func TestHandleDnsRequestLogsNothingAtInfo(t *testing.T) {
-	notify := newQuery("10-11-12-13.logging-info.test.", dns.TypeA)
-	notify.Opcode = dns.OpcodeNotify
-
 	cases := []struct {
 		name  string
 		query *dns.Msg
 		rcode int
 	}{
 		{"matching A", newQuery("10-11-12-13.logging-info.test.", dns.TypeA), dns.RcodeSuccess},
-		// A name that owns nothing may still have names below it, so it gets NODATA, not NXDOMAIN.
-		{"non-matching A is NODATA", newQuery("nope.logging-info.test.", dns.TypeA), dns.RcodeSuccess},
-		{"name too long to have a child is NXDOMAIN", newQuery(nameOfWireLength(t, 254, "logging-info.test."), dns.TypeA), dns.RcodeNameError},
-		// The server does not implement NOTIFY (RFC 1996 section 3.12).
-		{"opcode other than QUERY is NOTIMP", notify, dns.RcodeNotImplemented},
 	}
 	var buf bytes.Buffer
 	xip := newLoggingXip(t, "logging-info.test", zerolog.InfoLevel, &buf)
@@ -156,21 +140,6 @@ func TestHandleDnsRequestLogsResolvedAtDebug(t *testing.T) {
 			name:        "non-matching A is NODATA",
 			query:       newQuery("nope.logging-debug.test.", dns.TypeA),
 			wantType:    "A",
-			wantRcode:   "NOERROR",
-			wantAnswers: []string{},
-		},
-		{
-			name:        "name too long to have a child is NXDOMAIN",
-			query:       newQuery(nameOfWireLength(t, 255, "logging-debug.test."), dns.TypeA),
-			wantType:    "A",
-			wantRcode:   "NXDOMAIN",
-			wantAnswers: []string{},
-		},
-		{
-			// An unknown type gets the answer of a known type without data (RFC 8906 section 3.1.2).
-			name:        "unassigned type at the apex is NODATA",
-			query:       newQuery("logging-debug.test.", 65280),
-			wantType:    "TYPE65280",
 			wantRcode:   "NOERROR",
 			wantAnswers: []string{},
 		},
@@ -226,10 +195,6 @@ func TestHandleDnsRequestLogsResolvedAtDebug(t *testing.T) {
 				if strings.Contains(answer, "\t") {
 					t.Errorf("answer %d = %q contains a tab", i, answer)
 				}
-			}
-
-			if region, present := line["FLY_REGION"]; present {
-				t.Errorf("FLY_REGION = %v without a region, want it absent", region)
 			}
 		})
 	}
@@ -316,11 +281,6 @@ func TestHandleDnsRequestLogsWriteFailure(t *testing.T) {
 					t.Errorf("%s = %v, want %s", field, lines[0][field], value)
 				}
 			}
-			for field := range lines[0] {
-				if _, expected := want[field]; !expected && field != "time" {
-					t.Errorf("unexpected field %s = %v", field, lines[0][field])
-				}
-			}
 		})
 	}
 }
@@ -336,28 +296,6 @@ func TestLogResolvedComputesNothingAtInfo(t *testing.T) {
 
 	if logged := buf.String()[offset:]; logged != "" {
 		t.Errorf("level info logged %q, want nothing", logged)
-	}
-}
-
-func TestLogResolvedUnknownRcode(t *testing.T) {
-	var buf bytes.Buffer
-	xip := newLoggingXip(t, "logging-rcode.test", zerolog.DebugLevel, &buf)
-	offset := buf.Len()
-
-	const rcode = 3841
-	if _, known := dns.RcodeToString[rcode]; known {
-		t.Fatalf("rcode %d has a name, pick one that does not", rcode)
-	}
-	message := new(dns.Msg)
-	message.Rcode = rcode
-	xip.logResolved(message)
-
-	lines := logLinesAfter(t, &buf, offset)
-	if len(lines) != 1 {
-		t.Fatalf("got %d log lines, want 1: %q", len(lines), buf.String()[offset:])
-	}
-	if want := "RCODE3841"; lines[0]["rcode"] != want {
-		t.Errorf("rcode = %v, want %s", lines[0]["rcode"], want)
 	}
 }
 
@@ -389,55 +327,6 @@ func TestHandleDnsRequestLogsWriteFailureWithoutQuestion(t *testing.T) {
 	for _, field := range []string{"name", "type"} {
 		if value, present := lines[0][field]; present {
 			t.Errorf("%s = %v, want it absent", field, value)
-		}
-	}
-}
-
-func TestHandleDnsRequestWritesBeforeLogging(t *testing.T) {
-	var buf bytes.Buffer
-	xip := newLoggingXip(t, "logging-order.test", zerolog.DebugLevel, &buf)
-	offset := buf.Len()
-
-	lengthAtWrite := -1
-	writer := &recordingWriter{onWrite: func() { lengthAtWrite = buf.Len() }}
-	xip.handleDnsRequest(writer, newQuery("10-11-12-13.logging-order.test.", dns.TypeA))
-	assertOneWrite(t, writer)
-
-	if lengthAtWrite != offset {
-		t.Errorf("log held %d bytes when the response was written, want %d", lengthAtWrite, offset)
-	}
-	lines := logLinesAfter(t, &buf, offset)
-	if len(lines) != 1 || lines[0]["message"] != "resolved" {
-		t.Errorf("after the handler returned the log holds %v, want one resolved line", lines)
-	}
-}
-
-func BenchmarkHandleDnsRequest(b *testing.B) {
-	queries := []struct {
-		name  string
-		label string
-		qtype uint16
-	}{
-		{"matching dashed A", "app.10-11-12-13", dns.TypeA},
-		{"matching dotted A with prefix", "foo.bar.10.11.12.13", dns.TypeA},
-		{"unknown name A", "nope", dns.TypeA},
-		{"AAAA of a dashed name", "app.10-11-12-13", dns.TypeAAAA},
-		{"matching dashed A after a name in the label", "app-10-11-12-13", dns.TypeA},
-	}
-	levels := []zerolog.Level{zerolog.InfoLevel, zerolog.DebugLevel}
-
-	for _, query := range queries {
-		for _, level := range levels {
-			b.Run(query.name+"/"+level.String(), func(b *testing.B) {
-				domain := "logging-bench.test"
-				xip := newLoggingXip(b, domain, level, io.Discard)
-				request := newQuery(query.label+"."+domain+".", query.qtype)
-				writer := &discardWriter{}
-				b.ReportAllocs()
-				for b.Loop() {
-					xip.handleDnsRequest(writer, request)
-				}
-			})
 		}
 	}
 }

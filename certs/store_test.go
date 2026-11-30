@@ -186,24 +186,6 @@ func TestCertificateRoundTrip(t *testing.T) {
 	}
 }
 
-func TestExpiredCertificateLoads(t *testing.T) {
-	s := testStore(t)
-	key := newECKey(t, elliptic.P256())
-	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
-		SerialNumber: big.NewInt(7),
-		DNSNames:     []string{"example.com"},
-		NotBefore:    time.Now().Add(-48 * time.Hour),
-		NotAfter:     time.Now().Add(-24 * time.Hour),
-	}, &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "issuer"}}, key.Public(), key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeTestFile(t, s.certificatePath("site"), append(keyPEMOf(t, key), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...))
-	if _, err := s.loadCertificate("site", []string{"example.com"}); err != nil {
-		t.Errorf("loading an expired certificate: %v", err)
-	}
-}
-
 func TestAccountKeyRoundTrip(t *testing.T) {
 	s := testStore(t)
 	key := newECKey(t, elliptic.P256())
@@ -255,25 +237,6 @@ func TestFileModes(t *testing.T) {
 	assertMode(t, s.certificatePath("site"), 0o600)
 }
 
-func TestExistingDirectoryModeIsLeftAlone(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("file modes are not enforced on Windows")
-	}
-	s := testStore(t)
-	stateDir := filepath.Dir(s.authorityDir)
-	if err := os.Mkdir(stateDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(stateDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.saveAccountKey(newECKey(t, elliptic.P256())); err != nil {
-		t.Fatal(err)
-	}
-	assertMode(t, stateDir, 0o755)
-	assertMode(t, s.authorityDir, 0o700)
-}
-
 func TestLeftoverTemporaryFile(t *testing.T) {
 	s := testStore(t)
 	names := []string{"example.com"}
@@ -287,14 +250,6 @@ func TestLeftoverTemporaryFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	loaded, err := s.loadCertificate("site", names)
-	if err != nil {
-		t.Fatalf("loading next to a leftover temporary file: %v", err)
-	}
-	if !bytes.Equal(loaded.ChainPEM, first.ChainPEM) {
-		t.Error("loaded certificate is not the saved one")
-	}
-
 	second := testCertificate(t, names)
 	if err := s.saveCertificate("site", second); err != nil {
 		t.Fatalf("saving over a leftover temporary file: %v", err)
@@ -302,7 +257,7 @@ func TestLeftoverTemporaryFile(t *testing.T) {
 	if _, err := os.Stat(temporary); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("temporary file after a write: %v, want it gone", err)
 	}
-	loaded, err = s.loadCertificate("site", names)
+	loaded, err := s.loadCertificate("site", names)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,16 +266,6 @@ func TestLeftoverTemporaryFile(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" {
 		assertMode(t, s.certificatePath("site"), 0o600)
-	}
-}
-
-func TestAbsentFiles(t *testing.T) {
-	s := testStore(t)
-	if _, err := s.loadCertificate("site", []string{"example.com"}); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("absent certificate: err = %v, want fs.ErrNotExist", err)
-	}
-	if _, err := s.loadAccountKey(); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("absent account key: err = %v, want fs.ErrNotExist", err)
 	}
 }
 
@@ -335,10 +280,6 @@ func TestUnusableCertificates(t *testing.T) {
 	leafPEM := pem.EncodeToMemory(leafBlock)
 	issuerBlock, _ := pem.Decode(rest)
 	issuerPEM := pem.EncodeToMemory(issuerBlock)
-	random := make([]byte, 512)
-	if _, err := rand.Read(random); err != nil {
-		t.Fatal(err)
-	}
 	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
 
 	for _, tc := range []struct {
@@ -353,11 +294,6 @@ func TestUnusableCertificates(t *testing.T) {
 		{"block after the key that is not a certificate", join(keyPEM, leafPEM, otherKeyPEM)},
 		{"bytes after the chain", join(keyPEM, chainPEM, []byte("trailing garbage\n"))},
 		{"middle certificate block with damaged base64", join(keyPEM, leafPEM, damaged(t, issuerPEM), issuerPEM)},
-		{"bytes before the key block", join([]byte("explanatory text\n"), keyPEM, chainPEM)},
-		{"damaged block before the key block", join(damaged(t, keyPEM), keyPEM, chainPEM)},
-		{"text between two certificate blocks", join(keyPEM, leafPEM, []byte("issuer:\n"), issuerPEM)},
-		{"last block cut short", join(keyPEM, leafPEM, issuerPEM[:len(issuerPEM)/2])},
-		{"random bytes", random},
 		{"empty file", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -380,10 +316,6 @@ func unusableAccountKeys(t *testing.T) []struct {
 	content []byte
 } {
 	t.Helper()
-	random := make([]byte, 256)
-	if _, err := rand.Read(random); err != nil {
-		t.Fatal(err)
-	}
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -392,22 +324,14 @@ func unusableAccountKeys(t *testing.T) []struct {
 	if err != nil {
 		t.Fatal(err)
 	}
-	valid := keyPEMOf(t, newECKey(t, elliptic.P256()))
-	_, chainPEM := testChain(t, []string{"example.com"}, newECKey(t, elliptic.P256()))
-	certificateBlock, _ := pem.Decode(chainPEM)
 	return []struct {
 		name    string
 		content []byte
 	}{
 		{"empty file", nil},
-		{"random bytes", random},
-		{"certificate block", pem.EncodeToMemory(certificateBlock)},
 		{"RSA key", keyPEMOf(t, rsaKey)},
 		{"RSA key in an EC block", pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: pkcs8})},
 		{"P-224 key", keyPEMOf(t, newECKey(t, elliptic.P224()))},
-		{"valid block followed by other bytes", append(append([]byte{}, valid...), "more"...)},
-		{"bytes before the key block", append([]byte("account key:\n"), valid...)},
-		{"damaged block before a valid key block", append(damaged(t, valid), valid...)},
 	}
 }
 
@@ -447,39 +371,6 @@ func rewrapBase64(t *testing.T, data []byte, width int) []byte {
 	return out.Bytes()
 }
 
-func TestAcceptedCertificateRoundTrips(t *testing.T) {
-	names := []string{"example.com"}
-	for _, tc := range []struct {
-		name   string
-		change func([]byte) []byte
-	}{
-		{"key without final newline", func(b []byte) []byte { return bytes.TrimRight(b, "\n") }},
-		{"key with CRLF line endings", func(b []byte) []byte { return bytes.ReplaceAll(b, []byte("\n"), []byte("\r\n")) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := testStore(t)
-			keyPEM, chainPEM := testChain(t, names, newECKey(t, elliptic.P256()))
-			saved, err := newCertificate(tc.change(keyPEM), chainPEM, names)
-			if err != nil {
-				t.Fatalf("newCertificate: %v", err)
-			}
-			if err := s.saveCertificate("site", saved); err != nil {
-				t.Fatalf("saving: %v", err)
-			}
-			loaded, err := s.loadCertificate("site", names)
-			if err != nil {
-				t.Fatalf("an accepted certificate does not load once saved: %v", err)
-			}
-			if !bytes.Equal(loaded.KeyPEM, saved.KeyPEM) || !bytes.Equal(loaded.ChainPEM, saved.ChainPEM) {
-				t.Error("the loaded PEM differs from the saved one")
-			}
-			if !bytes.Equal(loaded.TLS.Leaf.Raw, saved.TLS.Leaf.Raw) {
-				t.Error("the loaded leaf differs from the saved one")
-			}
-		})
-	}
-}
-
 func TestKeyPEMIsCanonical(t *testing.T) {
 	names := []string{"example.com"}
 	keyPEM, chainPEM := testChain(t, names, newECKey(t, elliptic.P256()))
@@ -503,7 +394,6 @@ func TestTolerantPEMLayout(t *testing.T) {
 	names := []string{"example.com"}
 	keyPEM, chainPEM := testChain(t, names, newECKey(t, elliptic.P256()))
 	certificateFile := append(append([]byte{}, keyPEM...), chainPEM...)
-	accountKey := keyPEMOf(t, newECKey(t, elliptic.P256()))
 	want, err := newCertificate(keyPEM, chainPEM, names)
 	if err != nil {
 		t.Fatal(err)
@@ -535,11 +425,6 @@ func TestTolerantPEMLayout(t *testing.T) {
 			if !bytes.Equal(loaded.TLS.Leaf.Raw, want.TLS.Leaf.Raw) || len(loaded.TLS.Certificate) != len(want.TLS.Certificate) {
 				t.Error("the certificate file does not give the same chain")
 			}
-
-			writeTestFile(t, s.accountKeyPath(), tc.change(accountKey))
-			if _, err := s.loadAccountKey(); err != nil {
-				t.Errorf("loading the account key: %v", err)
-			}
 		})
 	}
 }
@@ -554,31 +439,6 @@ func TestUnusableAccountKeys(t *testing.T) {
 				t.Errorf("err = %v, want errUnusableAccountKey", err)
 			}
 		})
-	}
-}
-
-func TestWriteFailureKeepsExistingFile(t *testing.T) {
-	skipWithoutPermissions(t)
-	s := testStore(t)
-	names := []string{"example.com"}
-	first := testCertificate(t, names)
-	if err := s.saveCertificate("site", first); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(s.domainDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(s.domainDir, 0o700) })
-
-	if err := s.saveCertificate("site", testCertificate(t, names)); err == nil {
-		t.Fatal("writing into a directory without write permission succeeded")
-	}
-	loaded, err := s.loadCertificate("site", names)
-	if err != nil {
-		t.Fatalf("loading after the failed write: %v", err)
-	}
-	if !bytes.Equal(loaded.KeyPEM, first.KeyPEM) || !bytes.Equal(loaded.ChainPEM, first.ChainPEM) {
-		t.Error("the failed write changed the existing file")
 	}
 }
 

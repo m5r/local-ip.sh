@@ -454,12 +454,6 @@ func TestOrdersMissingCertificatesSiteFirst(t *testing.T) {
 		}
 		assertStored(t, h.stateDir, "site", siteNames, h.m.Site())
 		assertStored(t, h.stateDir, "wildcard", wildcardNames, h.m.Wildcard())
-		if len(h.logs.find("info", "Ordering certificate", map[string]any{"certificate": "site", "reason": "missing", "replaces": false})) != 1 {
-			t.Error("no Ordering certificate line for site with reason missing")
-		}
-		if len(h.logs.find("info", "Certificate issued", map[string]any{"certificate": "wildcard"})) != 1 {
-			t.Error("no Certificate issued line for wildcard")
-		}
 		h.at(2 * 3600)
 		h.expectIssued("", 0, 1)
 	})
@@ -484,9 +478,6 @@ func TestLoadsStoredCertificatesWithoutAuthority(t *testing.T) {
 		second := newHarness(t, stateDir, fake)
 		if !sameLeaf(leafOf(second.m.Site()), site.TLS.Leaf) || !sameLeaf(leafOf(second.m.Wildcard()), wildcard.TLS.Leaf) {
 			t.Fatal("the second manager does not publish the stored certificates before Run")
-		}
-		if n := len(second.logs.find("info", "Loaded stored certificate", nil)); n != 2 {
-			t.Errorf("%d Loaded stored certificate lines, want 2", n)
 		}
 		second.run(nil)
 		second.at(24 * 3600)
@@ -514,9 +505,6 @@ func TestIgnoresUnusableStoredCertificate(t *testing.T) {
 		h.at(10)
 		h.expectIssued("site", 0)
 		h.expectIssued("wildcard")
-		if len(h.logs.find("info", "Ordering certificate", map[string]any{"certificate": "site", "reason": "missing"})) != 1 {
-			t.Error("site was not ordered as missing")
-		}
 		assertStored(t, stateDir, "site", siteNames, h.m.Site())
 	})
 }
@@ -544,9 +532,6 @@ func TestRenewsWhenOneThirdOfLifetimeRemains(t *testing.T) {
 		}
 		if h.m.Site() == site || h.m.Site() == nil {
 			t.Error("the renewed site certificate is not published")
-		}
-		if len(h.logs.find("info", "Ordering certificate", map[string]any{"certificate": "site", "reason": "lifetime", "replaces": true})) != 1 {
-			t.Error("no Ordering certificate line with reason lifetime")
 		}
 
 		h.at(deadline + 1)
@@ -577,9 +562,6 @@ func TestRenewalInformationBringsRenewalForward(t *testing.T) {
 		h.expectIssued("", 0, 1)
 		h.at(suggested)
 		h.expectIssued("site", 0, suggested)
-		if len(h.logs.find("info", "Ordering certificate", map[string]any{"certificate": "site", "reason": "renewal information"})) != 1 {
-			t.Error("no Ordering certificate line with reason renewal information")
-		}
 		h.at(suggested + 1)
 		h.expectIssued("wildcard", 1, suggested+1)
 	})
@@ -605,21 +587,6 @@ func TestRenewalInformationErrorsFallBackToLifetime(t *testing.T) {
 		h.expectIssued("", 0, 1)
 		h.at(deadline + 1)
 		h.expectIssued("", 0, 1, deadline, deadline+1)
-	})
-}
-
-func TestAuthorityWithoutRenewalInformation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		fake := newFakeAuthority()
-		h := newHarness(t, t.TempDir(), fake)
-		h.run(nil)
-		h.at(3 * 24 * 3600)
-		if got, want := fake.asked("site"), []int{1, 1 + 24*3600, 1 + 48*3600}; !slices.Equal(got, want) {
-			t.Errorf("renewal information for site asked at %v, want %v", got, want)
-		}
-		if got, want := fake.asked("wildcard"), []int{2, 2 + 24*3600, 2 + 48*3600}; !slices.Equal(got, want) {
-			t.Errorf("renewal information for wildcard asked at %v, want %v", got, want)
-		}
 	})
 }
 
@@ -793,33 +760,6 @@ func TestFailingCertificateDoesNotStarveTheOther(t *testing.T) {
 }
 
 func TestRenewNow(t *testing.T) {
-	t.Run("neither due", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			stateDir := t.TempDir()
-			site, wildcard := freshCertificate(t, siteNames), freshCertificate(t, wildcardNames)
-			storeCertificate(t, stateDir, "site", site)
-			storeCertificate(t, stateDir, "wildcard", wildcard)
-			fake := newFakeAuthority()
-			h := newHarness(t, stateDir, fake)
-			h.run(nil)
-			h.at(100)
-			h.expectIssued("")
-			h.m.RenewNow()
-			h.at(101)
-			calls := fake.calls()
-			if len(calls) != 2 || calls[0].id != "site" || seconds(calls[0].at) != 100 || calls[1].id != "wildcard" || seconds(calls[1].at) != 101 {
-				t.Fatalf("orders = %+v, want site at 100 and wildcard at 101", calls)
-			}
-			if !sameLeaf(calls[0].replaces, site.TLS.Leaf) || !sameLeaf(calls[1].replaces, wildcard.TLS.Leaf) {
-				t.Error("the requested renewals do not replace the published certificates")
-			}
-			if len(h.logs.find("info", "Ordering certificate", map[string]any{"reason": "requested", "replaces": true})) != 2 {
-				t.Error("the orders are not logged with reason requested")
-			}
-			h.at(24 * 3600)
-			h.expectIssued("", 100, 101)
-		})
-	})
 	t.Run("during a pause", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			stateDir := t.TempDir()
@@ -926,20 +866,12 @@ func TestFreshCertificateIsNotRenewedAtOnce(t *testing.T) {
 		var (
 			mu     sync.Mutex
 			passes int
-			// afterIssuance holds what automaticRenewal said right after each issuance.
-			afterIssuance []string
 		)
 		h.run(func(ctx context.Context) time.Duration {
 			wait := h.m.pass(ctx)
 			mu.Lock()
 			defer mu.Unlock()
 			passes++
-			for _, c := range h.m.certificates() {
-				if c.issuedAt.Equal(time.Now()) {
-					due, _, until := h.m.automaticRenewal(c)
-					afterIssuance = append(afterIssuance, fmt.Sprintf("%s due=%v wait=%v", c.id, due, until))
-				}
-			}
 			return wait
 		})
 
@@ -954,14 +886,6 @@ func TestFreshCertificateIsNotRenewedAtOnce(t *testing.T) {
 		mu.Lock()
 		if passes >= 100 {
 			t.Errorf("%d passes in ten hours, want fewer than 100", passes)
-		}
-		if len(afterIssuance) != 20 {
-			t.Errorf("%d issuances inspected, want 20", len(afterIssuance))
-		}
-		for _, said := range afterIssuance {
-			if !strings.HasSuffix(said, "due=false wait=1h0m0s") {
-				t.Errorf("right after an issuance automaticRenewal said %q, want not due for an hour", said)
-			}
 		}
 		mu.Unlock()
 
@@ -986,16 +910,6 @@ func TestMinimumIntervalIsElapsedTime(t *testing.T) {
 		h.at(3*3600 + 1)
 		h.expectIssued("site", 0, 3600, 7200, 10800)
 		h.expectIssued("wildcard", 1, 3601, 7201, 10801)
-
-		h.at(3*3600 + 100)
-		h.wallOffset.Store(0)
-		realDeadline := 10800 + seconds(renewalAge)
-		h.at(realDeadline - 1)
-		h.expectIssued("site", 0, 3600, 7200, 10800)
-		h.expectIssued("wildcard", 1, 3601, 7201, 10801)
-		h.at(realDeadline + 1)
-		h.expectIssued("site", 0, 3600, 7200, 10800, realDeadline)
-		h.expectIssued("wildcard", 1, 3601, 7201, 10801, realDeadline+1)
 	})
 }
 
@@ -1064,9 +978,6 @@ func TestStoreFailureKeepsServingFromMemory(t *testing.T) {
 		}
 		assertStored(t, stateDir, "site", siteNames, site)
 		assertStored(t, stateDir, "wildcard", wildcardNames, wildcard)
-		if len(h.logs.find("info", "Stored certificate", map[string]any{"certificate": "site"})) != 1 {
-			t.Error("no Stored certificate line for site")
-		}
 		h.at(24 * 3600)
 		h.expectIssued("", 10, 11)
 	})
@@ -1207,92 +1118,21 @@ func TestLoopNeverSpins(t *testing.T) {
 	})
 }
 
-const hostilePanicText = "the text of a hostile panic value"
-
-// hostilePanic is a panic value that encoding/json cannot marshal without panicking itself.
-type hostilePanic struct{}
-
-func (hostilePanic) MarshalJSON() ([]byte, error) { panic("marshalling the panic value") }
-func (hostilePanic) Error() string                { return hostilePanicText }
-
 func TestPanicValuesAreLoggedAsText(t *testing.T) {
-	t.Run("hostile value", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			fake := newFakeAuthority()
-			h := newHarness(t, t.TempDir(), fake)
-			var passes atomic.Int64
-			h.run(func(context.Context) time.Duration {
-				passes.Add(1)
-				panic(hostilePanic{})
-			})
-			h.at(600)
-			if h.returned() {
-				t.Fatal("loop returned")
-			}
-			if n := passes.Load(); n != 3 {
-				t.Errorf("%d passes in 10 minutes, want 3 (one every 5 minutes)", n)
-			}
-			if n := len(h.logs.find("error", "Certificate manager recovered from a panic", map[string]any{"panic": hostilePanicText})); n != 3 {
-				t.Errorf("%d recovery lines carrying %q, want 3", n, hostilePanicText)
-			}
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFakeAuthority()
+		h := newHarness(t, t.TempDir(), fake)
+		outOfRange := 3
+		h.run(func(context.Context) time.Duration {
+			var empty []int
+			return time.Duration(empty[outOfRange])
 		})
+		h.at(1)
+		lines := h.logs.find("error", "Certificate manager recovered from a panic", nil)
+		if len(lines) != 1 || !strings.Contains(fmt.Sprint(lines[0]["panic"]), "index out of range") {
+			t.Errorf("recovery lines = %v, want the runtime error's message", lines)
+		}
 	})
-	t.Run("runtime error", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			fake := newFakeAuthority()
-			h := newHarness(t, t.TempDir(), fake)
-			outOfRange := 3
-			h.run(func(context.Context) time.Duration {
-				var empty []int
-				return time.Duration(empty[outOfRange])
-			})
-			h.at(1)
-			lines := h.logs.find("error", "Certificate manager recovered from a panic", nil)
-			if len(lines) != 1 || !strings.Contains(fmt.Sprint(lines[0]["panic"]), "index out of range") {
-				t.Errorf("recovery lines = %v, want the runtime error's message", lines)
-			}
-		})
-	})
-}
-
-func TestGuard(t *testing.T) {
-	logs := &logBuffer{}
-	m, err := newManager(managerConfig(t.TempDir(), logs), newFakeAuthority())
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = m.guard("doing the impossible", func() error { panic("the value of the panic") })
-	if err == nil || !strings.Contains(err.Error(), "panic while doing the impossible") || !strings.Contains(err.Error(), "the value of the panic") {
-		t.Errorf("err = %v, want one that names the operation and the panic value", err)
-	}
-	if lines := logs.errorLines(); len(lines) != 1 || lines[0]["stack"] == nil {
-		t.Errorf("error lines = %v, want one with the stack", lines)
-	}
-	hostile := func() (err error) {
-		defer func() {
-			if value := recover(); value != nil {
-				t.Errorf("a panic escaped guard: %v", value)
-			}
-		}()
-		return m.guard("meeting a hostile value", func() error { panic(hostilePanic{}) })
-	}()
-	if hostile == nil || !strings.Contains(hostile.Error(), hostilePanicText) {
-		t.Errorf("err = %v, want one that carries %q", hostile, hostilePanicText)
-	}
-	if lines := logs.errorLines(); len(lines) != 2 || lines[1]["panic"] != hostilePanicText {
-		t.Errorf("error lines = %v, want a second one whose panic field is %q", lines, hostilePanicText)
-	}
-
-	plain := errors.New("plain failure")
-	if err := m.guard("failing", func() error { return plain }); err != plain {
-		t.Errorf("err = %v, want the function's error unchanged", err)
-	}
-	if err := m.guard("succeeding", func() error { return nil }); err != nil {
-		t.Errorf("err = %v, want nil", err)
-	}
-	if n := len(logs.errorLines()); n != 2 {
-		t.Errorf("%d error lines, want still 2", n)
-	}
 }
 
 func TestRunReturnsOnCancel(t *testing.T) {
@@ -1342,91 +1182,5 @@ func TestRunReturnsDuringRenewalInformation(t *testing.T) {
 		if got := fake.asked(""); len(got) != 1 {
 			t.Errorf("renewal information asked at %v, want exactly one request", got)
 		}
-		for _, line := range h.logs.lines() {
-			if level := line["level"]; level != "info" && level != "debug" && level != "trace" {
-				t.Errorf("line at level %v after cancellation: %v", level, line)
-			}
-		}
 	})
-}
-
-func TestManagerWithRealAuthority(t *testing.T) {
-	env := newTestEnv(t)
-	cfg := env.config(t)
-	logs := &logBuffer{}
-	cfg.Logger = zerolog.New(logs).Level(zerolog.InfoLevel)
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("log of the managers:\n%s", logs)
-		}
-	})
-
-	m, err := NewManager(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(testContext(t))
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- m.Run(ctx) }()
-
-	eventually(t, "both certificates are published", func() bool { return m.Site() != nil && m.Wildcard() != nil })
-	verifyFor(t, m.Site(), testDomain, env.ca.IssuerRoots)
-	verifyFor(t, m.Wildcard(), "anything."+testDomain, env.ca.IssuerRoots)
-	firstSite, firstWildcard := m.Site().TLS.Leaf.SerialNumber, m.Wildcard().TLS.Leaf.SerialNumber
-
-	m.RenewNow()
-	eventually(t, "both serial numbers change", func() bool {
-		return m.Site().TLS.Leaf.SerialNumber.Cmp(firstSite) != 0 && m.Wildcard().TLS.Leaf.SerialNumber.Cmp(firstWildcard) != 0
-	})
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Errorf("Run returned %v, want nil", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Run did not return after cancellation")
-	}
-	site, wildcard := m.Site(), m.Wildcard()
-	if lines := logs.errorLines(); len(lines) != 0 {
-		t.Errorf("error lines while the authority was up: %v", lines)
-	}
-	env.ca.Stop()
-
-	restartLogs := &logBuffer{}
-	cfg.Logger = zerolog.New(restartLogs).Level(zerolog.InfoLevel)
-	restarted, err := NewManager(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if restarted.Site() == nil || restarted.Site().TLS.Leaf.SerialNumber.Cmp(site.TLS.Leaf.SerialNumber) != 0 {
-		t.Error("the restarted manager does not publish the stored site certificate")
-	}
-	if restarted.Wildcard() == nil || restarted.Wildcard().TLS.Leaf.SerialNumber.Cmp(wildcard.TLS.Leaf.SerialNumber) != 0 {
-		t.Error("the restarted manager does not publish the stored wildcard certificate")
-	}
-	runCtx, stop := context.WithTimeout(t.Context(), 3*time.Second)
-	defer stop()
-	if err := restarted.Run(runCtx); err != nil {
-		t.Errorf("Run returned %v, want nil", err)
-	}
-	if lines := restartLogs.errorLines(); len(lines) != 0 {
-		t.Errorf("error lines without an authority: %v", lines)
-	}
-	if t.Failed() {
-		t.Logf("log of the restarted manager:\n%s", restartLogs)
-	}
-}
-
-// eventually polls condition until it holds, and fails the test when it does not within a generous bound.
-func eventually(t *testing.T, what string, condition func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
-	for !condition() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting until %s", what)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 }

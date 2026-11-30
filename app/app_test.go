@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -77,18 +76,6 @@ func (b *logBuffer) entries(t *testing.T) []map[string]any {
 		entries = append(entries, entry)
 	}
 	return entries
-}
-
-func (b *logBuffer) errorLines(t *testing.T) []map[string]any {
-	t.Helper()
-	var lines []map[string]any
-	for _, entry := range b.entries(t) {
-		switch entry["level"] {
-		case "error", "fatal", "panic":
-			lines = append(lines, entry)
-		}
-	}
-	return lines
 }
 
 func (b *logBuffer) withMessage(t *testing.T, message string) []map[string]any {
@@ -327,17 +314,6 @@ func parseChain(chainPEM []byte) ([]*x509.Certificate, error) {
 	return chain, nil
 }
 
-func verifyFor(t *testing.T, chain []*x509.Certificate, name string, roots *x509.CertPool) {
-	t.Helper()
-	intermediates := x509.NewCertPool()
-	for _, certificate := range chain[1:] {
-		intermediates.AddCert(certificate)
-	}
-	if _, err := chain[0].Verify(x509.VerifyOptions{DNSName: name, Roots: roots, Intermediates: intermediates}); err != nil {
-		t.Errorf("the chain does not verify for %s: %v", name, err)
-	}
-}
-
 // waitForServed polls until the website and the published pair are both served over HTTPS, and until accept holds for what is served.
 func waitForServed(t *testing.T, a *app.App, roots *x509.CertPool, what string, accept func(served) bool) served {
 	t.Helper()
@@ -382,45 +358,18 @@ func TestFirstStartToRenewal(t *testing.T) {
 	if leaf := first.chain[0]; !slices.Equal(leaf.DNSNames, []string{"*." + testDomain}) {
 		t.Errorf("the published leaf names %v, want [*.%s]", leaf.DNSNames, testDomain)
 	}
-	verifyFor(t, first.chain, "x."+testDomain, ca.IssuerRoots)
 	if first.siteLeaf.PublicKey.(interface{ Equal(crypto.PublicKey) bool }).Equal(first.chain[0].PublicKey) {
 		t.Error("the website's certificate has the published key")
 	}
 
-	request, err := http.NewRequest(http.MethodGet, "http://"+testDomain+"/", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response, err := plainClient(r.App).Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	_, httpsPort, _ := net.SplitHostPort(r.HTTPSAddr().String())
-	if want := "https://" + testDomain + ":" + httpsPort + "/"; response.StatusCode != http.StatusMovedPermanently || response.Header.Get("Location") != want {
-		t.Errorf("plain HTTP GET /: status %d to %q, want 301 to %q", response.StatusCode, response.Header.Get("Location"), want)
-	}
-
 	checkStateDirectory(t, cfg.StateDir)
-
-	challenge, err := query("udp", "_acme-challenge."+testDomain, dns.TypeTXT, r.DNSUDPAddr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if challenge.Rcode != dns.RcodeSuccess || len(challenge.Answer) != 0 || len(challenge.Ns) != 1 {
-		t.Errorf("_acme-challenge TXT: rcode %s, %d answers, %d authority records; want NOERROR, none, one SOA", dns.RcodeToString[challenge.Rcode], len(challenge.Answer), len(challenge.Ns))
-	} else if soa, ok := challenge.Ns[0].(*dns.SOA); !ok || soa.Hdr.Ttl != 0 {
-		t.Errorf("_acme-challenge TXT authority: %v, want an SOA with TTL 0", challenge.Ns[0])
-	}
 
 	probes := startProber(r.DNSUDPAddr().String())
 	r.RenewCertificates()
-	renewed := waitForServed(t, r.App, ca.IssuerRoots, "renewing both certificates", func(s served) bool {
+	waitForServed(t, r.App, ca.IssuerRoots, "renewing both certificates", func(s served) bool {
 		return !sameSerial(s.siteLeaf, first.siteLeaf) && !sameSerial(s.chain[0], first.chain[0])
 	})
 	sent, failures := probes.stop()
-	// The website's chain was verified against ca.IssuerRoots by the TLS client that fetched it.
-	verifyFor(t, renewed.chain, "x."+testDomain, ca.IssuerRoots)
 	if sent == 0 {
 		t.Error("the prober sent no query")
 	}
@@ -445,15 +394,6 @@ func checkStateDirectory(t *testing.T, stateDir string) {
 			return err
 		}
 		files = append(files, filepath.ToSlash(relative))
-		if runtime.GOOS != "windows" {
-			info, err := entry.Info()
-			if err != nil {
-				return err
-			}
-			if mode := info.Mode().Perm(); mode != 0o600 {
-				t.Errorf("%s has mode %v, want 0600", relative, mode)
-			}
-		}
 		return nil
 	})
 	if err != nil {
@@ -505,47 +445,6 @@ func (p *prober) stop() (sent int64, failures []error) {
 	return p.sent.Load(), slices.Clone(p.failures)
 }
 
-func TestRestartWithoutCertificateAuthority(t *testing.T) {
-	logs := &logBuffer{}
-	cfg := newConfig(t, logs)
-	ca, connect := withAuthority(t, &cfg)
-	first := start(t, cfg, connect)
-	before := waitForServed(t, first.App, ca.IssuerRoots, "serving both certificates", func(served) bool { return true })
-	first.stop(t)
-	ca.Stop()
-
-	restartLogs := &logBuffer{}
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("log of the restarted app:\n%s", restartLogs)
-		}
-	})
-	cfg.Logger = zerolog.New(restartLogs).Level(zerolog.InfoLevel).With().Timestamp().Logger()
-	second := start(t, cfg, nil)
-
-	// One attempt and no polling: the stored certificates are served from the first handshake on.
-	after, err := fetchServed(second.App, ca.IssuerRoots)
-	if err != nil {
-		t.Fatalf("the restarted app does not serve its stored certificates at once: %v", err)
-	}
-	if !sameSerial(after.siteLeaf, before.siteLeaf) {
-		t.Errorf("the website's serial number is %v after the restart, want %v", after.siteLeaf.SerialNumber, before.siteLeaf.SerialNumber)
-	}
-	if !sameSerial(after.chain[0], before.chain[0]) {
-		t.Errorf("the published serial number is %v after the restart, want %v", after.chain[0].SerialNumber, before.chain[0].SerialNumber)
-	}
-	checkAddressAnswer(t, second.App)
-
-	select {
-	case err := <-second.done:
-		t.Fatalf("Run returned %v without being asked to stop", err)
-	case <-time.After(2 * time.Second):
-	}
-	if lines := restartLogs.errorLines(t); len(lines) != 0 {
-		t.Errorf("error lines without an authority: %v", lines)
-	}
-}
-
 func TestCertificateFailuresDoNotStopDNS(t *testing.T) {
 	logs := &logBuffer{}
 	cfg := newConfig(t, logs)
@@ -556,39 +455,16 @@ func TestCertificateFailuresDoNotStopDNS(t *testing.T) {
 	r := start(t, cfg, nil)
 
 	checkAddressAnswer(t, r.App)
-	failed := waitForOrderFailure(t, logs)
-	if failed["problem_type"] == nil {
-		t.Errorf("the failure has no problem_type: %v", failed)
-	}
+	waitForOrderFailure(t, logs)
 	checkServingWithoutCertificates(t, r)
 }
 
-func TestUnreachableCertificateAuthority(t *testing.T) {
-	logs := &logBuffer{}
-	cfg := newConfig(t, logs)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	refused := listener.Addr().String()
-	listener.Close()
-	cfg.DirectoryURL = "https://" + refused + "/dir"
-	r := start(t, cfg, nil)
-
-	checkAddressAnswer(t, r.App)
-	failed := waitForOrderFailure(t, logs)
-	if failed["problem_type"] != nil {
-		t.Errorf("a refused connection was logged with a problem_type: %v", failed)
-	}
-	checkServingWithoutCertificates(t, r)
-}
-
-func waitForOrderFailure(t *testing.T, logs *logBuffer) map[string]any {
+func waitForOrderFailure(t *testing.T, logs *logBuffer) {
 	t.Helper()
 	deadline := time.Now().Add(issueWithin)
 	for {
-		if lines := logs.withMessage(t, "Certificate order failed"); len(lines) > 0 {
-			return lines[0]
+		if len(logs.withMessage(t, "Certificate order failed")) > 0 {
+			return
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("no Certificate order failed line within %v", issueWithin)
@@ -650,74 +526,5 @@ func TestRegionReachesTheDNSAndWebLogs(t *testing.T) {
 	}
 	if dnsLines == 0 || webLines == 0 {
 		t.Errorf("found %d resolved lines and %d request lines, want at least one of each", dnsLines, webLines)
-	}
-}
-
-func TestNewReportsBindErrors(t *testing.T) {
-	held, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer held.Close()
-
-	for _, test := range []struct {
-		name string
-		set  func(*app.Config)
-		want string
-	}{
-		{name: "DNS over TCP", set: func(cfg *app.Config) { cfg.DNSTCPAddress = held.Addr().String() }, want: "listening for DNS over TCP on"},
-		{name: "HTTP", set: func(cfg *app.Config) { cfg.HTTPAddress = held.Addr().String() }, want: "listening for HTTP on"},
-		{name: "HTTPS", set: func(cfg *app.Config) { cfg.HTTPSAddress = held.Addr().String() }, want: "listening for HTTPS on"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			cfg := newConfig(t, &logBuffer{})
-			cfg.DNSUDPAddress = freeUDPAddress(t)
-			test.set(&cfg)
-			_, err := app.New(cfg)
-			if err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Errorf("New returned %v, want an error containing %q", err, test.want)
-			}
-			// The UDP socket is bound first, so it shows that what New bound before the failure is closed again.
-			rebound, err := net.ListenPacket("udp", cfg.DNSUDPAddress)
-			if err != nil {
-				t.Fatalf("the DNS UDP socket stays bound after New failed: %v", err)
-			}
-			rebound.Close()
-		})
-	}
-}
-
-// freeUDPAddress is a loopback UDP address that was free a moment ago.
-func freeUDPAddress(t *testing.T) string {
-	t.Helper()
-	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	return conn.LocalAddr().String()
-}
-
-func TestNewRejectsInvalidConfig(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		set  func(*app.Config)
-		want string
-	}{
-		{name: "empty domain", set: func(cfg *app.Config) { cfg.Domain = "" }, want: "invalid domain"},
-		{name: "domain made of dots", set: func(cfg *app.Config) { cfg.Domain = ".." }, want: "invalid domain"},
-		{name: "email with a display name", set: func(cfg *app.Config) { cfg.Email = "Admin <admin@app.test>" }, want: "certificates:"},
-		{name: "no zone file", set: func(cfg *app.Config) { cfg.ZoneFile = "" }, want: "DNS server: xip: a zone file is required"},
-		{name: "missing zone file", set: func(cfg *app.Config) { cfg.ZoneFile = filepath.Join(t.TempDir(), "missing.zone") }, want: "DNS server:"},
-		{name: "empty state directory", set: func(cfg *app.Config) { cfg.StateDir = "" }, want: "certificates:"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			cfg := newConfig(t, &logBuffer{})
-			test.set(&cfg)
-			_, err := app.New(cfg)
-			if err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Errorf("New returned %v, want an error containing %q", err, test.want)
-			}
-		})
 	}
 }

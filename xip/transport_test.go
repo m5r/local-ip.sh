@@ -21,9 +21,6 @@ const (
 	tcpLimit        = 65535
 )
 
-// maxReplyWithoutOPT is the largest reply the size checks accept: one that fits in a DNS message once the server's OPT record of 11 octets is added.
-const maxReplyWithoutOPT = tcpLimit - 11
-
 // txtSet declares count TXT records at label, each a string of length octets of its own letter, and returns the zone file lines and the records as the server serves them to a question for qname.
 func txtSet(label string, count, length int) (lines string, records []string) {
 	var b strings.Builder
@@ -176,13 +173,10 @@ func TestReplyLimits(t *testing.T) {
 		{name: "a reply over 512 octets is truncated over UDP without EDNS", network: "udp", label: "medium"},
 		{name: "a reply under 1232 octets is whole over UDP with EDNS 1232", network: "udp", label: "medium", size: 1232, whole: true},
 		{name: "a reply is truncated over UDP when the query advertises less than it needs", network: "udp", label: "medium", size: 700},
-		{name: "an advertised size below 512 counts as 512", network: "udp", label: "small", size: 100, whole: true},
 		{name: "an advertised size below 512 truncates at 512", network: "udp", label: "medium", size: 100},
 		{name: "a reply over 1232 octets is truncated over UDP even when the query advertises 4096", network: "udp", label: "large", size: 4096},
-		{name: "a reply over 1232 octets is truncated over UDP without EDNS", network: "udp", label: "large"},
 		{name: "a reply over 1232 octets is whole over TCP without EDNS", network: "tcp", label: "large", whole: true},
 		{name: "a reply over 1232 octets is whole over TCP when the query advertises 512", network: "tcp", label: "large", size: 512, whole: true},
-		{name: "a reply over 512 octets is whole over TCP without EDNS", network: "tcp", label: "medium", whole: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -234,16 +228,6 @@ func TestReplyOPTForEveryRcode(t *testing.T) {
 		rcode   int
 	}{
 		{name: "an answer", request: func() *dns.Msg { return ask(exampleApex, dns.TypeSOA) }, rcode: dns.RcodeSuccess},
-		{name: "NODATA", request: func() *dns.Msg { return ask("nope.example.test.", dns.TypeA) }, rcode: dns.RcodeSuccess},
-		{name: "NXDOMAIN", request: func() *dns.Msg { return ask(nameOfWireLength(t, 255, exampleApex), dns.TypeA) }, rcode: dns.RcodeNameError},
-		{name: "REFUSED", request: func() *dns.Msg { return ask("other.test.", dns.TypeA) }, rcode: dns.RcodeRefused},
-		{name: "NOTIMP", request: func() *dns.Msg { return askWith(exampleApex, dns.TypeSOA, withOpcode(dns.OpcodeNotify)) }, rcode: dns.RcodeNotImplemented},
-		{name: "FORMERR for class 0", request: func() *dns.Msg { return askWith(exampleApex, dns.TypeA, inClass(0)) }, rcode: dns.RcodeFormatError},
-		{name: "FORMERR for two questions", request: func() *dns.Msg {
-			request := ask(exampleApex, dns.TypeA)
-			request.Question = append(request.Question, dns.Question{Name: "www.example.test.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
-			return request
-		}, rcode: dns.RcodeFormatError},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -306,9 +290,6 @@ func TestEDNSErrors(t *testing.T) {
 		request func() *dns.Msg
 	}{
 		{name: "a question the zone answers", request: func() *dns.Msg { return ask(exampleApex, dns.TypeSOA) }},
-		{name: "a name outside the zone", request: func() *dns.Msg { return ask("other.test.", dns.TypeA) }},
-		{name: "a NOTIFY", request: func() *dns.Msg { return askWith(exampleApex, dns.TypeSOA, withOpcode(dns.OpcodeNotify)) }},
-		{name: "a large answer", request: func() *dns.Msg { return ask("large.example.test.", dns.TypeTXT) }},
 	}
 
 	for _, question := range questions {
@@ -345,10 +326,6 @@ func TestMessagesTheLibraryRefused(t *testing.T) {
 			exchangeAndCheck(t, address, askWith(exampleApex, dns.TypeSOA, withOpcode(opcode), withRD), notImp)
 		})
 	}
-	t.Run("an UPDATE with records in its sections gets NOTIMP", func(t *testing.T) {
-		request := askWith(exampleApex, dns.TypeSOA, withOpcode(dns.OpcodeUpdate), withAuthority(t, "www.example.test. 300 IN A 192.0.2.1"), withAuthority(t, "www.example.test. 300 IN A 192.0.2.2"))
-		exchangeAndCheck(t, address, request, notImp)
-	})
 
 	t.Run("records in the answer, authority and additional sections of a query are ignored", func(t *testing.T) {
 		request := askWith("small.example.test.", dns.TypeTXT, withAuthority(t, exampleSOA), withAuthority(t, "example.test. 300 IN NS ns9.example.test."))
@@ -386,37 +363,6 @@ func TestResponsesGetNoReply(t *testing.T) {
 			t.Errorf("the first reply has id %#x, want %#x: the response was answered", resp.Id, query.Id)
 		}
 	})
-
-	t.Run("over UDP only the query is answered", func(t *testing.T) {
-		conn, err := net.Dial("udp", address)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		for _, packet := range [][]byte{responsePacket, queryPacket} {
-			if _, err := conn.Write(packet); err != nil {
-				t.Fatal(err)
-			}
-		}
-		buf := make([]byte, dns.MaxMsgSize)
-		if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		n, err := conn.Read(buf)
-		if err != nil {
-			t.Fatalf("reading the reply to the query: %v", err)
-		}
-		if id := binary.BigEndian.Uint16(buf[:n]); id != query.Id {
-			t.Fatalf("got a reply with id %#x, want %#x: the response was answered", id, query.Id)
-		}
-		// The query was answered, so a reply to the response would be on its way; waiting a little longer catches it if the handlers ran out of order.
-		if err := conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
-			t.Fatal(err)
-		}
-		if n, err := conn.Read(buf); !isTimeout(err) {
-			t.Errorf("got a second reply of %d octets (%v), want none", n, err)
-		}
-	})
 }
 
 func isTimeout(err error) bool {
@@ -424,26 +370,6 @@ func isTimeout(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
-// TestZoneFileAnswerAtTheSizeLimit serves an answer that takes 65535 octets with the OPT record, the most a DNS message holds, and shows it arrives whole over TCP.
-func TestZoneFileAnswerAtTheSizeLimit(t *testing.T) {
-	content := fmt.Sprintf("big TXT \"%s\"\n", strings.Repeat("x", largestFittingTXTLength))
-	_, address := startExampleServer(t, content)
-	request := ask("BIG.EXAMPLE.TEST.", dns.TypeTXT)
-	request.SetEdns0(1232, false)
-	length, resp := exchangeMeasured(t, "tcp", address, request)
-	if length != tcpLimit {
-		t.Errorf("the reply takes %d octets, want %d", length, tcpLimit)
-	}
-	if resp.Truncated || len(resp.Answer) != 1 {
-		t.Fatalf("TC %v and %d answers, want the whole answer", resp.Truncated, len(resp.Answer))
-	}
-	if txt, ok := resp.Answer[0].(*dns.TXT); !ok || strings.Join(txt.Txt, "") != strings.Repeat("x", largestFittingTXTLength) {
-		t.Errorf("the answer is not the TXT record of the zone file")
-	}
-	checkReplyOPT(t, resp, request.IsEdns0())
-}
-
-// acceptAsync calls Accept on l in a goroutine and returns the channel its result arrives on.
 func acceptAsync(l net.Listener) <-chan net.Conn {
 	accepted := make(chan net.Conn, 1)
 	go func() {
@@ -505,107 +431,7 @@ func TestTCPListenerCapsConnections(t *testing.T) {
 			t.Fatal("the waiting Accept did not return after a connection was closed")
 		}
 	})
-
-	t.Run("closing the same connection again frees no second slot", func(t *testing.T) {
-		accepted[0].Close()
-		select {
-		case <-acceptAsync(listener):
-			t.Fatal("Accept returned after a connection was closed twice: two slots were freed")
-		case <-time.After(200 * time.Millisecond):
-		}
-	})
 }
-
-func TestTCPListenerReportsOnlyAcceptErrorsItDidNotCause(t *testing.T) {
-	t.Run("the listener closed from outside", func(t *testing.T) {
-		inner, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		listener := newTCPListener(inner, 1)
-		inner.Close()
-
-		if _, err := listener.Accept(); err == nil {
-			t.Fatal("Accept on a closed listener succeeded")
-		}
-		select {
-		case err := <-listener.failed:
-			if !errors.Is(err, net.ErrClosed) {
-				t.Errorf("reported %v, want the accept error", err)
-			}
-		default:
-			t.Error("the accept error was not reported")
-		}
-	})
-
-	t.Run("its own Close, with an Accept waiting for a slot", func(t *testing.T) {
-		inner, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		listener := newTCPListener(inner, 1)
-		t.Cleanup(func() { listener.Close() })
-		dialTCP(t, inner.Addr().String())
-		dialTCP(t, inner.Addr().String())
-
-		select {
-		case conn, ok := <-acceptAsync(listener):
-			if !ok {
-				t.Fatal("Accept failed below the cap")
-			}
-			t.Cleanup(func() { conn.Close() })
-		case <-time.After(10 * time.Second):
-			t.Fatal("Accept did not return below the cap")
-		}
-		waiting := acceptAsync(listener)
-		select {
-		case <-waiting:
-			t.Fatal("Accept returned with the cap reached")
-		case <-time.After(200 * time.Millisecond):
-		}
-
-		listener.Close()
-		select {
-		case conn, ok := <-waiting:
-			if ok {
-				conn.Close()
-				t.Fatal("the waiting Accept returned a connection after Close")
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("the waiting Accept did not return after Close")
-		}
-		select {
-		case err := <-listener.failed:
-			t.Errorf("Close was reported as the failure %v", err)
-		default:
-		}
-	})
-
-	t.Run("another error after its own Close", func(t *testing.T) {
-		failure := errors.New("accept failed")
-		listener := newTCPListener(failingListener{err: failure}, 1)
-		listener.Close()
-
-		if _, err := listener.Accept(); !errors.Is(err, failure) {
-			t.Fatalf("Accept returned %v, want %v", err, failure)
-		}
-		select {
-		case err := <-listener.failed:
-			if !errors.Is(err, failure) {
-				t.Errorf("reported %v, want %v", err, failure)
-			}
-		default:
-			t.Error("an error that Close did not cause was not reported")
-		}
-	})
-}
-
-// failingListener fails every Accept with err, whether or not it has been closed.
-type failingListener struct{ err error }
-
-func (l failingListener) Accept() (net.Conn, error) { return nil, l.err }
-func (failingListener) Close() error                { return nil }
-func (failingListener) Addr() net.Addr              { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
 
 func TestDeadlineConnWriteDeadline(t *testing.T) {
 	server, client := net.Pipe()

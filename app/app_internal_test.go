@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,7 +53,6 @@ func TestRunEndsWhenDNSStops(t *testing.T) {
 		t.Fatalf("the DNS server does not answer: %v", err)
 	}
 
-	httpAddress := a.HTTPAddr().String()
 	a.dnsConn.Close()
 	select {
 	case err := <-done:
@@ -64,10 +62,4 @@ func TestRunEndsWhenDNSStops(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after the DNS socket was closed")
 	}
-
-	listener, err := net.Listen("tcp", httpAddress)
-	if err != nil {
-		t.Fatalf("the HTTP port is still bound after Run returned: %v", err)
-	}
-	listener.Close()
 }

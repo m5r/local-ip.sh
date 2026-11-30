@@ -4,7 +4,6 @@ package cmd
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -131,18 +130,5 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 		case w.lines <- strings.TrimSuffix(line, "\n"):
 		default:
 		}
-	}
-}
-
-// endedBy fails the test unless err says the child was ended by sig.
-func endedBy(t *testing.T, err error, sig syscall.Signal) {
-	t.Helper()
-	var exitError *exec.ExitError
-	if !errors.As(err, &exitError) {
-		t.Fatalf("the child exited with %v, want to be ended by %v", err, sig)
-	}
-	status, ok := exitError.Sys().(syscall.WaitStatus)
-	if !ok || !status.Signaled() || status.Signal() != sig {
-		t.Fatalf("the child ended with %v, want to be ended by %v", exitError, sig)
 	}
 }

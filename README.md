@@ -104,11 +104,9 @@ The rules of the file:
 - A record without a TTL takes the one set by `$TTL` or, as usual in zone files, the TTL of the record before it, and 300 seconds when neither exists; stating `$TTL` at the top keeps a TTL written on one record from becoming the default of the next. A TTL is at most 2147483647, the largest RFC 2181 lets a resolver keep as written. The records of one name and type share one TTL.
 - The domain has exactly one SOA record, served as written. Its serial is yours to maintain if you want it to mean something: nothing in this server reads it, since zone transfers are refused.
 - The domain has at least one NS record. A name server named inside the domain must own an A or AAAA record in the file, must be outside every delegated subdomain, and must not carry an address in its name, since such a name cannot own records. A name server outside the domain needs nothing more. The answer to an NS query for the domain carries the A and AAAA records of its name servers inside the domain in the additional section.
-- The other records are A, AAAA, CAA, CNAME, MX, SRV and TXT records at the domain or below it. None may be at `_acme-challenge` or at a name that carries an address, a CNAME record must be alone at its name, point outside the domain and not be at the domain itself, and the target of an MX or SRV record inside the domain and outside every delegated subdomain must own an address record or carry an address in its name, and must own no CNAME record; the domain itself has an address only when the file gives it an A or AAAA record.
-- Every answer must fit in a DNS message together with the OPT record of an EDNS reply, which leaves 65524 octets.
-- The `$GENERATE` directive is not supported: no line of the file may begin with `$GENERATE`.
+- The other records are A, AAAA, CAA, CNAME, MX, SRV and TXT records at the domain or below it. None may be at `_acme-challenge` or at a name that carries an address, a CNAME record must be alone at its name and point outside the domain, and the target of an MX or SRV record inside the domain and outside every delegated subdomain must own an address record or carry an address in its name, and must own no CNAME record; the domain itself has an address only when the file gives it an A or AAAA record.
 
-Anything else stops the server at startup with an error naming the file and the record, or the line for `$GENERATE`.
+Anything else stops the server at startup with an error naming the file and the record.
 
 The server computes two kinds of answers itself, and the file declares neither: the A record of a name that carries an address, and the TXT records at `_acme-challenge`. A query for another type at an alias such as `www` gets its CNAME record; any other name without the records asked for gets an empty answer with the domain's SOA record in the authority section, and never NXDOMAIN unless it is too long to have any name below it. A query for `ANY` at a name with records gets the HINFO record of RFC 8482 instead of the records, or the CNAME record at an alias. There are no zone transfers.
 
@@ -126,7 +124,7 @@ sub      NS  ns.example.net.
 ns1.sub  A   192.0.2.1
 ```
 
-Delegations are NS records below the domain with A or AAAA glue records for their name servers: a delegated name server must be inside the delegated subdomain, with glue, or outside the domain entirely, nested delegations and a delegation of `_acme-challenge` are refused, and nothing but glue may be declared at or below a delegated name. Glue must not hold an address the zone file gives one of the domain's own name servers, since the delegation would point back at this server.
+Delegations are NS records below the domain with A or AAAA glue records for their name servers: a delegated name server inside the delegated subdomain needs glue, nested delegations and a delegation of `_acme-challenge` are refused, and nothing but glue may be declared at or below a delegated name.
 
 For any query at or below `sub.example.com`, whatever its type, the server answers with a referral instead of answering itself: no answer, the AA flag clear, the delegation's NS records in the authority section and the glue addresses in the additional section (a DS query for `sub.example.com` itself is still answered by this server, as DS records belong to the parent zone).
 

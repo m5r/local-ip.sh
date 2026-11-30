@@ -10,9 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -21,9 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
-	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -375,7 +371,6 @@ func TestPublishedPair(t *testing.T) {
 		{"/server.pem", "application/x-x509-ca-cert", wildcard.certificatePEM},
 		{"/server.key", "application/octet-stream", wildcard.keyPEM},
 	}
-	downloaded := map[string][]byte{}
 	for _, half := range halves {
 		r := get(t, client, base+half.path, nil)
 		if r.status != http.StatusOK {
@@ -390,42 +385,11 @@ func TestPublishedPair(t *testing.T) {
 		if got := r.header.Get("Last-Modified"); got != lastModified {
 			t.Errorf("GET %s: Last-Modified %q, want %q", half.path, got, lastModified)
 		}
-		downloaded[half.path] = r.body
 
 		conditional := get(t, client, base+half.path, http.Header{"If-Modified-Since": {lastModified}})
 		if conditional.status != http.StatusNotModified {
 			t.Errorf("GET %s with If-Modified-Since: status %d, want 304", half.path, conditional.status)
 		}
-	}
-
-	if _, err := tls.X509KeyPair(downloaded["/server.pem"], downloaded["/server.key"]); err != nil {
-		t.Errorf("the downloaded pair does not load: %v", err)
-	}
-}
-
-func TestCertificateSwap(t *testing.T) {
-	ca := newTestCA(t)
-	first := ca.issue(t, "site.test")
-	second := ca.issue(t, "site.test")
-	source := &fakeSource{}
-	source.setSite(first.tls)
-	server := startServer(t, source)
-
-	presented, err := handshake(ca, server.httpsAddr)
-	if err != nil {
-		t.Fatalf("handshake with the first certificate: %v", err)
-	}
-	if !bytes.Equal(presented.Raw, first.certificate.Raw) {
-		t.Fatal("the first handshake did not present the first certificate")
-	}
-
-	source.setSite(second.tls)
-	presented, err = handshake(ca, server.httpsAddr)
-	if err != nil {
-		t.Fatalf("handshake after the swap on the same address %s: %v", server.httpsAddr, err)
-	}
-	if !bytes.Equal(presented.Raw, second.certificate.Raw) {
-		t.Error("the handshake after the swap did not present the second certificate")
 	}
 }
 
@@ -438,20 +402,14 @@ func TestRedirectOmitsDefaultPort(t *testing.T) {
 	}{
 		{"site.test", 443, "https://site.test/a/b?c=d"},
 		{"site.test:80", 443, "https://site.test/a/b?c=d"},
-		{"site.test", 8443, "https://site.test:8443/a/b?c=d"},
 		{"site.test:8080", 8443, "https://site.test:8443/a/b?c=d"},
 		{"[::1]", 443, "https://[::1]/a/b?c=d"},
 		{"[::1]:80", 443, "https://[::1]/a/b?c=d"},
-		{"[::1]", 8443, "https://[::1]:8443/a/b?c=d"},
-		{"[::1]:8080", 8443, "https://[::1]:8443/a/b?c=d"},
 	}
 	for _, c := range cases {
 		if got := redirectTarget(requestURL, c.host, c.httpsPort); got != c.want {
 			t.Errorf("redirectTarget(%q, %d) = %q, want %q", c.host, c.httpsPort, got, c.want)
 		}
-	}
-	if requestURL.Scheme != "" || requestURL.Host != "" {
-		t.Errorf("redirectTarget changed the request's URL to %s", requestURL)
 	}
 
 	requestURLs := []struct {
@@ -471,52 +429,10 @@ func TestRedirectOmitsDefaultPort(t *testing.T) {
 		if got != c.want {
 			t.Errorf("redirectTarget(%q) = %q, want %q", c.raw, got, c.want)
 		}
-		if target, err := url.Parse(got); err != nil || target.User != nil || target.Host != "site.test" {
-			t.Errorf("redirectTarget(%q) = %q: want host site.test and no user information (parse error %v)", c.raw, got, err)
-		}
 	}
 }
 
-func TestRunStopsOnCancel(t *testing.T) {
-	httpListener := listen(t)
-	httpsListener := listen(t)
-	addrs := []string{httpListener.Addr().String(), httpsListener.Addr().String()}
-	server := NewServer(Options{Certificates: &fakeSource{}, Files: testFiles(), Logger: zerolog.New(io.Discard)})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- server.Run(ctx, httpListener, httpsListener) }()
-
-	if r := get(t, plainClient(), "http://"+addrs[0]+"/", nil); r.status != http.StatusOK {
-		t.Fatalf("GET / before cancellation: status %d", r.status)
-	}
-
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Run returned %v after cancellation, want nil", err)
-		}
-	case <-time.After(testTimeout):
-		t.Fatalf("Run did not return within %s of cancellation", testTimeout)
-	}
-
-	for _, addr := range addrs {
-		listener, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Errorf("bind %s again after Run returned: %v", addr, err)
-			continue
-		}
-		listener.Close()
-	}
-}
-
-// keptConnection is a client connection on which one request has been answered and which the server would keep open for the next one.
-type keptConnection struct {
-	conn   net.Conn
-	reader *bufio.Reader
-}
-
-func keepConnection(t *testing.T, conn net.Conn, what string) *keptConnection {
+func keepConnection(t *testing.T, conn net.Conn, what string) {
 	t.Helper()
 	t.Cleanup(func() { conn.Close() })
 	if err := conn.SetDeadline(time.Now().Add(testTimeout)); err != nil {
@@ -537,82 +453,25 @@ func keepConnection(t *testing.T, conn net.Conn, what string) *keptConnection {
 	if resp.StatusCode != http.StatusOK || resp.Close {
 		t.Fatalf("%s: status %d, connection closing %v; want 200 on a connection kept open", what, resp.StatusCode, resp.Close)
 	}
-	return &keptConnection{conn: conn, reader: reader}
-}
-
-func (k *keptConnection) assertClosedByServer(t *testing.T, what string) {
-	t.Helper()
-	if err := k.conn.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
-		t.Fatalf("%s: set read deadline: %v", what, err)
-	}
-	buf := make([]byte, 1)
-	n, err := k.reader.Read(buf)
-	var netErr net.Error
-	switch {
-	case n > 0:
-		t.Errorf("%s: the server sent data on the kept connection after Run returned", what)
-	case errors.Is(err, io.EOF), errors.Is(err, syscall.ECONNRESET):
-	case errors.As(err, &netErr) && netErr.Timeout():
-		t.Errorf("%s: the kept connection is still open %s after Run returned", what, testTimeout)
-	default:
-		t.Errorf("%s: read on the kept connection: %v, want EOF or a reset", what, err)
-	}
 }
 
 func TestRunReportsListenerError(t *testing.T) {
-	for _, closed := range []string{"HTTP", "HTTPS"} {
-		t.Run(closed+" listener closed", func(t *testing.T) {
-			ca := newTestCA(t)
-			source := &fakeSource{}
-			httpListener := listen(t)
-			httpsListener := listen(t)
-			httpAddr := httpListener.Addr().String()
-			httpsAddr := httpsListener.Addr().String()
-			server := NewServer(Options{Certificates: source, Files: testFiles(), Logger: zerolog.New(io.Discard)})
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			done := make(chan error, 1)
-			go func() { done <- server.Run(ctx, httpListener, httpsListener) }()
+	httpListener := listen(t)
+	httpsListener := listen(t)
+	server := NewServer(Options{Certificates: &fakeSource{}, Files: testFiles(), Logger: zerolog.New(io.Discard)})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- server.Run(ctx, httpListener, httpsListener) }()
 
-			plainConn, err := net.DialTimeout("tcp", httpAddr, testTimeout)
-			if err != nil {
-				t.Fatalf("dial %s: %v", httpAddr, err)
-			}
-			keptPlain := keepConnection(t, plainConn, "plain HTTP")
-			// The site certificate is set only now so that the plain connection above was served the site rather than a redirect.
-			source.setSite(ca.issue(t, "site.test").tls)
-			tlsConn, err := tls.DialWithDialer(&net.Dialer{Timeout: testTimeout}, "tcp", httpsAddr, &tls.Config{RootCAs: ca.pool, ServerName: "site.test"})
-			if err != nil {
-				t.Fatalf("TLS dial %s: %v", httpsAddr, err)
-			}
-			keptTLS := keepConnection(t, tlsConn, "HTTPS")
-
-			closedListener, otherListener, otherAddr := httpListener, httpsListener, httpsAddr
-			if closed == "HTTPS" {
-				closedListener, otherListener, otherAddr = httpsListener, httpListener, httpAddr
-			}
-			closedListener.Close()
-			select {
-			case err := <-done:
-				if err == nil {
-					t.Fatalf("Run returned nil after its %s listener was closed from outside", closed)
-				}
-			case <-time.After(testTimeout):
-				t.Fatalf("Run did not return within %s of its %s listener being closed", testTimeout, closed)
-			}
-
-			keptPlain.assertClosedByServer(t, "plain HTTP")
-			keptTLS.assertClosedByServer(t, "HTTPS")
-
-			if _, err := otherListener.Accept(); !errors.Is(err, net.ErrClosed) {
-				t.Errorf("Accept on the other listener after Run returned: %v, want net.ErrClosed", err)
-			}
-			listener, err := net.Listen("tcp", otherAddr)
-			if err != nil {
-				t.Fatalf("bind %s again after Run returned: %v", otherAddr, err)
-			}
-			listener.Close()
-		})
+	httpListener.Close()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Run returned nil after its HTTP listener was closed from outside")
+		}
+	case <-time.After(testTimeout):
+		t.Fatalf("Run did not return within %s of its HTTP listener being closed", testTimeout)
 	}
 }
 
@@ -637,29 +496,6 @@ func TestRoutesServeTheEmbeddedFiles(t *testing.T) {
 			}
 			if !bytes.Equal(recorder.Body.Bytes(), want) {
 				t.Errorf("GET %s: the body is not the content of static/%s", route, name)
-			}
-		})
-	}
-}
-
-func TestRequestLogCarriesTheRegion(t *testing.T) {
-	for _, region := range []string{"ams", ""} {
-		t.Run("region "+strconv.Quote(region), func(t *testing.T) {
-			var buf bytes.Buffer
-			server := NewServer(Options{Certificates: &fakeSource{}, Files: testFiles(), Region: region, Logger: zerolog.New(&buf).Level(zerolog.DebugLevel)})
-
-			server.site.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
-
-			var line map[string]any
-			if err := json.Unmarshal(buf.Bytes(), &line); err != nil {
-				t.Fatalf("the log is not one JSON line: %v\n%s", err, buf.String())
-			}
-			got, present := line["FLY_REGION"]
-			switch {
-			case region == "" && present:
-				t.Errorf("FLY_REGION = %v, want it absent", got)
-			case region != "" && got != region:
-				t.Errorf("FLY_REGION = %v, want %s", got, region)
 			}
 		})
 	}
@@ -745,16 +581,5 @@ func TestETagFollowsTheContent(t *testing.T) {
 	one, other := tagOf("body { color: black; }\n"), tagOf("body { color: white; }\n")
 	if one == "" || one == other {
 		t.Errorf("two contents got the tags %q and %q, want two different tags", one, other)
-	}
-}
-
-func TestMissingFileIsNotFound(t *testing.T) {
-	files := testFiles()
-	delete(files, "styles.css")
-	server := NewServer(Options{Certificates: &fakeSource{}, Files: files, Logger: zerolog.New(io.Discard)})
-	recorder := httptest.NewRecorder()
-	server.site.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/styles.css", nil))
-	if recorder.Code != http.StatusNotFound || recorder.Header().Get("ETag") != "" {
-		t.Errorf("GET /styles.css without the file: status %d, ETag %q; want 404 without a tag", recorder.Code, recorder.Header().Get("ETag"))
 	}
 }

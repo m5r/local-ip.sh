@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/netip"
 	"slices"
 	"strings"
 
@@ -17,13 +16,7 @@ const zoneFileDefaultTTL = 300
 // maxTTL is the largest TTL a record may have: RFC 2181 section 8 has a receiver treat a TTL with the most significant bit set as zero, so a larger value would not be served as written.
 const maxTTL = 1<<31 - 1
 
-// maxResponseSize is the largest reply the server may build, measured without an OPT record: a reply that does not fit in a DNS message once the OPT record of an EDNS query is added would be truncated even over TCP, leaving a resolver no transport to get it whole.
-// The checks apply it wherever input without a bound of its own decides the size of a reply: the zone file and the challenge values.
-const maxResponseSize = dns.MaxMsgSize - optRecordLength
-
 const maxNameWireLength = 255
-
-const maxLabelLength = 63
 
 const unsupportedTypeMessage = "the zone file takes SOA and NS records at the apex, NS records for delegations, and A, AAAA, CAA, CNAME, MX, SRV and TXT records"
 
@@ -43,7 +36,7 @@ type zoneFile struct {
 	cuts    *zoneCuts
 	records []dns.RR // outside every delegation, in file order, owner and RDATA names canonical
 	soa     *dns.SOA // one of records
-	// nameServerAddresses are the A and AAAA records of the apex NS targets inside the zone, among records: the additional section of the NS answer at the apex, and the addresses no delegation may point back to.
+	// nameServerAddresses are the A and AAAA records of the apex NS targets inside the zone, among records: the additional section of the NS answer at the apex.
 	nameServerAddresses []dns.RR
 }
 
@@ -95,24 +88,14 @@ func parseZoneFile(r io.Reader, file string, server zoneServer) (*zoneFile, erro
 	if err := zc.checkApexNSTargets(records, file, names, addressOwners); err != nil {
 		return nil, err
 	}
-	nameServerAddresses := apexNameServerAddresses(records, names)
-	zoneRecords, err := zc.separateRecords(records, file, names, nameServerAddresses)
+	zoneRecords, err := zc.separateRecords(records, file, names)
 	if err != nil {
 		return nil, err
 	}
 	if err := zc.checkTargets(zoneRecords, file, names); err != nil {
 		return nil, err
 	}
-	if err := checkAnswerSizes(zoneRecords, file); err != nil {
-		return nil, err
-	}
-	if err := checkApexNameServerAnswerSize(zoneRecords, nameServerAddresses, file, names.apex); err != nil {
-		return nil, err
-	}
-	if err := zc.checkReferralSizes(file); err != nil {
-		return nil, err
-	}
-	return &zoneFile{cuts: zc, records: zoneRecords, soa: soa, nameServerAddresses: nameServerAddresses}, nil
+	return &zoneFile{cuts: zc, records: zoneRecords, soa: soa, nameServerAddresses: apexNameServerAddresses(records, names)}, nil
 }
 
 func newZoneNames(file string, server zoneServer) (zoneNames, error) {
@@ -162,9 +145,6 @@ func readZoneRecords(r io.Reader, file string, apex string) ([]dns.RR, *dns.SOA,
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading zone file %s: %w", file, err)
 	}
-	if line, found := generateDirectiveLine(string(content)); found {
-		return nil, nil, fmt.Errorf("zone file %s: line %d: $GENERATE is not supported", file, line)
-	}
 
 	zp := dns.NewZoneParser(bytes.NewReader(content), apex, file)
 	zp.SetDefaultTTL(zoneFileDefaultTTL)
@@ -209,9 +189,6 @@ func readZoneRecords(r io.Reader, file string, apex string) ([]dns.RR, *dns.SOA,
 		if hdr.Rrtype == dns.TypeSOA && owner != apex {
 			return nil, nil, recordError(file, rr, "an SOA record must be at the apex %s", apex)
 		}
-		if hdr.Rrtype == dns.TypeCNAME && owner == apex {
-			return nil, nil, recordError(file, rr, "a CNAME record cannot be at the apex")
-		}
 		if hasWildcardLabel(owner) {
 			return nil, nil, recordError(file, rr, "wildcard owners are not supported")
 		}
@@ -247,18 +224,6 @@ func readZoneRecords(r io.Reader, file string, apex string) ([]dns.RR, *dns.SOA,
 		return nil, nil, fmt.Errorf("zone file %s: there is no NS record at the apex %s: the zone needs at least one name server", file, apex)
 	}
 	return records, soa, nil
-}
-
-// generateDirectiveLine returns the number of the first line that begins, at the first column, with $GENERATE in any letter case followed by a space or a tab: the parser expands that directive by itself into records with a TTL of 3600 seconds whatever $TTL and the default TTL say, which would surprise the operator.
-// It is a guard that catches the directive as anyone writes it, not a parser: a directive split with parentheses gets past it, and a continuation line or a line of a quoted string that begins so is refused although it is data; both are accepted costs of not repeating the library's lexer.
-func generateDirectiveLine(content string) (int, bool) {
-	for i, line := range strings.Split(content, "\n") {
-		end := strings.IndexAny(line, " \t")
-		if end >= 0 && strings.EqualFold(line[:end], "$GENERATE") {
-			return i + 1, true
-		}
-	}
-	return 0, false
 }
 
 // duplicateKey returns the record in wire format with its TTL set to 0, uncompressed: two records are duplicates when they would be sent the same apart from their TTL.
@@ -320,9 +285,6 @@ func (zc *zoneCuts) checkDelegations(records []dns.RR, file string, challenge st
 			return recordError(file, rr, "%s is reserved and cannot be delegated", cut)
 		}
 		if !dns.IsSubDomain(cut, ns.Ns) {
-			if dns.IsSubDomain(zc.apex, ns.Ns) {
-				return recordError(file, rr, "name server %s is inside the zone %s but outside the delegated zone %s; it must be inside the delegated zone (with glue) or outside the zone", ns.Ns, zc.apex, cut)
-			}
 			continue
 		}
 		if !addresses[ns.Ns] {
@@ -373,7 +335,7 @@ func apexNameServerAddresses(records []dns.RR, names zoneNames) []dns.RR {
 
 // separateRecords adds every address record inside a cut to the delegation it is glue for and returns the other records, the records of the zone, in file order.
 // It applies the rules on records against the whole file, each record against all of them, in the order they are written, before the next record.
-func (zc *zoneCuts) separateRecords(records []dns.RR, file string, names zoneNames, nameServerAddresses []dns.RR) ([]dns.RR, error) {
+func (zc *zoneCuts) separateRecords(records []dns.RR, file string, names zoneNames) ([]dns.RR, error) {
 	cnames := make(map[string]int)
 	others := make(map[string]int)
 	for _, rr := range records {
@@ -396,7 +358,7 @@ func (zc *zoneCuts) separateRecords(records []dns.RR, file string, names zoneNam
 			continue
 		}
 		if cut, d, ok := zc.find(owner); ok {
-			if err := zc.attachGlue(rr, file, cut, d, nameServerAddresses); err != nil {
+			if err := zc.attachGlue(rr, file, cut, d); err != nil {
 				return nil, err
 			}
 			continue
@@ -421,20 +383,14 @@ func (zc *zoneCuts) separateRecords(records []dns.RR, file string, names zoneNam
 	return zoneRecords, nil
 }
 
-// attachGlue adds an address record inside the cut to its delegation, rejecting a record that is not glue or that points back at one of the zone's own name servers.
-func (zc *zoneCuts) attachGlue(rr dns.RR, file string, cut string, d delegation, nameServerAddresses []dns.RR) error {
+// attachGlue adds an address record inside the cut to its delegation, rejecting a record that is not glue.
+func (zc *zoneCuts) attachGlue(rr dns.RR, file string, cut string, d delegation) error {
 	owner := rr.Header().Name
 	if rrtype := rr.Header().Rrtype; rrtype != dns.TypeA && rrtype != dns.TypeAAAA {
 		return recordError(file, rr, "%s is at or below the delegation %s, where this server answers with a referral: only the addresses of its name servers can be declared there", owner, cut)
 	}
 	if !isNameServerOf(d, owner) {
 		return recordError(file, rr, "address record is not glue: %s is not a name server of the delegation %s", owner, cut)
-	}
-	if addr, ok := glueAddress(rr); ok && slices.ContainsFunc(nameServerAddresses, func(own dns.RR) bool {
-		ownAddr, ok := glueAddress(own)
-		return ok && ownAddr == addr
-	}) {
-		return recordError(file, rr, "name server %s has the address %s, which is one of this zone's own name server addresses; the delegation would point back at this server", owner, addr)
 	}
 	d.glue = append(d.glue, rr)
 	zc.cuts[cut] = d
@@ -475,78 +431,6 @@ func (zc *zoneCuts) checkTargets(zoneRecords []dns.RR, file string, names zoneNa
 		}
 		if _, carriesAddress := addressIn(names.labelsBelow(target)); !carriesAddress && !addressOwners[target] {
 			return recordError(file, rr, "target %s is inside the zone %s and has no address record", target, names.apex)
-		}
-	}
-	return nil
-}
-
-// checkAnswerSizes measures the answer for every record set of the zone, in file order of its first record.
-func checkAnswerSizes(zoneRecords []dns.RR, file string) error {
-	type setKey struct {
-		owner  string
-		rrtype uint16
-	}
-	var order []setKey
-	sets := make(map[setKey][]dns.RR)
-	for _, rr := range zoneRecords {
-		key := setKey{owner: rr.Header().Name, rrtype: rr.Header().Rrtype}
-		if _, seen := sets[key]; !seen {
-			order = append(order, key)
-		}
-		sets[key] = append(sets[key], rr)
-	}
-
-	for _, key := range order {
-		size, err := answerSize(key.owner, sets[key])
-		if err != nil {
-			return fmt.Errorf("zone file %s: building the answer for %s %s: %w", file, key.owner, dns.Type(key.rrtype), err)
-		}
-		if size > maxResponseSize {
-			return fmt.Errorf("zone file %s: the answer for %s %s takes %d octets, more than the limit of %d octets for a DNS message", file, key.owner, dns.Type(key.rrtype), size, maxResponseSize)
-		}
-	}
-	return nil
-}
-
-// checkApexNameServerAnswerSize measures the answer for NS at the apex with the addresses of the name servers in its additional section, which checkAnswerSizes does not count.
-func checkApexNameServerAnswerSize(zoneRecords, nameServerAddresses []dns.RR, file string, apex string) error {
-	var apexNS []dns.RR
-	for _, rr := range zoneRecords {
-		if rr.Header().Name == apex && rr.Header().Rrtype == dns.TypeNS {
-			apexNS = append(apexNS, rr)
-		}
-	}
-	qname := upperASCII(apex)
-	size, err := responseSize(qname, dns.TypeNS, ownedBy(qname, apexNS), nil, nameServerAddresses)
-	if err != nil {
-		return fmt.Errorf("zone file %s: building the answer for %s NS: %w", file, apex, err)
-	}
-	if size > maxResponseSize {
-		return fmt.Errorf("zone file %s: the answer for %s NS with the addresses of its name servers takes %d octets, more than the limit of %d octets for a DNS message", file, apex, size, maxResponseSize)
-	}
-	return nil
-}
-
-func glueAddress(rr dns.RR) (netip.Addr, bool) {
-	var addr netip.Addr
-	var ok bool
-	switch record := rr.(type) {
-	case *dns.A:
-		addr, ok = netip.AddrFromSlice(record.A)
-	case *dns.AAAA:
-		addr, ok = netip.AddrFromSlice(record.AAAA)
-	}
-	return addr.Unmap(), ok
-}
-
-func (zc *zoneCuts) checkReferralSizes(file string) error {
-	for _, cut := range slices.Sorted(maps.Keys(zc.cuts)) {
-		size, err := largestReferralSize(cut, zc.cuts[cut])
-		if err != nil {
-			return fmt.Errorf("zone file %s: delegation %s: building the largest referral: %w", file, cut, err)
-		}
-		if size > maxResponseSize {
-			return fmt.Errorf("zone file %s: delegation %s: the largest referral takes %d octets, more than the limit of %d octets for a DNS message", file, cut, size, maxResponseSize)
 		}
 	}
 	return nil
@@ -626,84 +510,4 @@ func hasWildcardLabel(name string) bool {
 		}
 	}
 	return false
-}
-
-// largestReferralSize packs the referral for the longest name that can exist inside the cut.
-func largestReferralSize(cut string, d delegation) (int, error) {
-	qname, err := referralProbeName(cut)
-	if err != nil {
-		return 0, err
-	}
-	return responseSize(qname, dns.TypeA, nil, d.nsRecords, d.glue)
-}
-
-// answerSize packs the answer for a record set as the server sends it, owned by the question name, with the owner in ASCII upper case as the question: the stored names are in lower case and name compression matches case exactly, so this is the question whose answer compresses least.
-func answerSize(owner string, set []dns.RR) (int, error) {
-	qname := upperASCII(owner)
-	answer := make([]dns.RR, len(set))
-	for i, rr := range set {
-		answer[i] = dns.Copy(rr)
-		answer[i].Header().Name = qname
-	}
-	return responseSize(qname, set[0].Header().Rrtype, answer, nil, nil)
-}
-
-// responseSize packs a response to the question qname qtype with the given sections, compressed as the server sends it, and returns its length in octets.
-func responseSize(qname string, qtype uint16, answer, authority, additional []dns.RR) (int, error) {
-	msg := new(dns.Msg)
-	msg.SetQuestion(qname, qtype)
-	msg.Answer = answer
-	msg.Ns = authority
-	msg.Extra = additional
-	msg.Compress = true
-	packed, err := msg.Pack()
-	if err != nil {
-		return 0, err
-	}
-	return len(packed), nil
-}
-
-// referralProbeName is the longest name inside the cut, in upper case. The stored records are in
-// lower case and name compression matches case exactly, so a lower-case probe would let them
-// compress against the question and understate the referral for a query in any other case.
-func referralProbeName(cut string) (string, error) {
-	name, err := longestNameIn(cut)
-	if err != nil {
-		return "", err
-	}
-	return upperASCII(name), nil
-}
-
-// upperASCII upper-cases ASCII letters only; strings.ToUpper would also map non-ASCII octets and
-// can change the length of the name.
-func upperASCII(name string) string {
-	b := []byte(name)
-	for i, c := range b {
-		if 'a' <= c && c <= 'z' {
-			b[i] = c - ('a' - 'A')
-		}
-	}
-	return string(b)
-}
-
-func longestNameIn(cut string) (string, error) {
-	buf := make([]byte, maxNameWireLength)
-	wireLength, err := dns.PackDomainName(cut, buf, 0, nil, false)
-	if err != nil {
-		return "", fmt.Errorf("packing %s: %w", cut, err)
-	}
-
-	var prefix strings.Builder
-	remaining := maxNameWireLength - wireLength
-	for remaining >= 2 {
-		length := min(maxLabelLength, remaining-1)
-		// A remainder of one octet cannot hold a label, so give one octet to the next label instead.
-		if remaining-(length+1) == 1 {
-			length--
-		}
-		prefix.WriteString(strings.Repeat("x", length))
-		prefix.WriteByte('.')
-		remaining -= length + 1
-	}
-	return prefix.String() + cut, nil
 }

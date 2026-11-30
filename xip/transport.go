@@ -16,9 +16,6 @@ import (
 // advertisedUDPSize is the largest UDP reply the server sends and the size its OPT record advertises: the value of DNS flag day 2020, small enough to cross common paths without IP fragmentation.
 const advertisedUDPSize = 1232
 
-// optRecordLength is the length in wire format of the OPT record the server adds to a reply: the root name and the fixed fields, without options.
-const optRecordLength = 11
-
 // The limits of a TCP connection. The read timeouts and the query count are the library's defaults, set here so that they do not change with it; the library has no cap on connections and sets no write deadline.
 const (
 	maxTCPConnections = 256

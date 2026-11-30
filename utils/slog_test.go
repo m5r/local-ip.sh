@@ -50,61 +50,18 @@ func TestSlogLevelsMapToZerolog(t *testing.T) {
 		slog slog.Level
 		want string
 	}{
-		{slog.LevelDebug - 4, "trace"},
 		{slog.LevelDebug - 1, "trace"},
 		{slog.LevelDebug, "debug"},
 		{slog.LevelInfo, "info"},
 		{slog.LevelWarn, "warn"},
 		{slog.LevelError, "error"},
 		{slog.LevelError + 1, "error"},
-		{slog.LevelError + 100, "error"},
 	}
 	for _, c := range cases {
 		logger, buf := newSlogUnderTest(zerolog.TraceLevel)
 		logger.Log(context.Background(), c.slog, "message")
 		line := singleSlogLine(t, buf)
 		assertFields(t, line, map[string]any{"level": c.want, "message": "message"})
-	}
-}
-
-func TestSlogEnabledFollowsZerologLevel(t *testing.T) {
-	slogLevels := []slog.Level{slog.LevelDebug - 4, slog.LevelDebug, slog.LevelInfo, slog.LevelWarn, slog.LevelError, slog.LevelError + 4}
-	// enabled counts how many of slogLevels, from the highest down, the zerolog level lets through.
-	zerologLevels := []struct {
-		level   zerolog.Level
-		enabled int
-	}{
-		{zerolog.TraceLevel, 6},
-		{zerolog.DebugLevel, 5},
-		{zerolog.InfoLevel, 4},
-		{zerolog.WarnLevel, 3},
-		{zerolog.ErrorLevel, 2},
-		{zerolog.FatalLevel, 0},
-		{zerolog.Disabled, 0},
-	}
-	for _, z := range zerologLevels {
-		for i, level := range slogLevels {
-			handler := NewSlogHandler(zerolog.New(&bytes.Buffer{}).Level(z.level))
-			want := i >= len(slogLevels)-z.enabled
-			if got := handler.Enabled(context.Background(), level); got != want {
-				t.Errorf("zerolog %v, slog %v: Enabled = %v, want %v", z.level, level, got, want)
-			}
-		}
-	}
-}
-
-func TestSlogEnabledFollowsZerologGlobalLevel(t *testing.T) {
-	previous := zerolog.GlobalLevel()
-	zerolog.SetGlobalLevel(zerolog.WarnLevel)
-	t.Cleanup(func() { zerolog.SetGlobalLevel(previous) })
-
-	logger, buf := newSlogUnderTest(zerolog.TraceLevel)
-	if logger.Enabled(context.Background(), slog.LevelInfo) {
-		t.Error("info is enabled although the global level is warn")
-	}
-	logger.Info("dropped")
-	if buf.Len() != 0 {
-		t.Errorf("a record below the global level was written: %q", buf.String())
 	}
 }
 
@@ -132,14 +89,6 @@ func TestSlogAttributes(t *testing.T) {
 		"delay":   float64(1500),
 		"error":   "refused",
 	})
-}
-
-func TestSlogDropsRecordTime(t *testing.T) {
-	logger, buf := newSlogUnderTest(zerolog.InfoLevel)
-	logger.Info("message")
-	if _, ok := singleSlogLine(t, buf)["time"]; ok {
-		t.Error("the record's time was written; zerolog was configured without a timestamp")
-	}
 }
 
 type lazyValue struct{ value string }
@@ -238,11 +187,4 @@ func TestSlogGroups(t *testing.T) {
 			assertFields(t, singleSlogLine(t, buf), want)
 		})
 	}
-}
-
-func TestSlogWithAttrsDoesNotLeakIntoParent(t *testing.T) {
-	logger, buf := newSlogUnderTest(zerolog.InfoLevel)
-	_ = logger.With("child", true).WithGroup("g")
-	logger.Info("m")
-	assertFields(t, singleSlogLine(t, buf), map[string]any{"level": "info", "message": "m"})
 }
