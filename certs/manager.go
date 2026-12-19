@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"runtime/debug"
 	"sync/atomic"
 	"time"
@@ -229,10 +230,82 @@ func (m *Manager) guard(operation string, f func() error) (err error) {
 	return f()
 }
 
-// automaticRenewal reports whether c is due for a renewal nobody asked for, and why. When it is not, wait is how long until it can be, and is positive. c must be published. It is the only place that takes this decision, so that the decision and the wait can never disagree.
-func (m *Manager) automaticRenewal(c *certificateState) (due bool, reason string, wait time.Duration) {
-	leaf := c.published.Load().TLS.Leaf
-	deadline, reason := renewalDeadline(leaf), "lifetime"
+// never is the wait of an action that has nothing to do: it is not ready, and it does not shorten the wait for the next pass.
+const never = time.Duration(math.MaxInt64)
+
+// pass does what can be done now and returns how long to wait before the next pass.
+//
+// Each thing it can do answers one question, how long until it may run: zero or less means now, and never means there is nothing to do. The pass runs what is ready and waits for the shortest answer, so whether an action runs and when the loop wakes for it are one decision and can never disagree.
+func (m *Manager) pass(ctx context.Context) time.Duration {
+	for _, c := range m.certificates() {
+		if m.untilSave(c) <= 0 {
+			m.save(c)
+		}
+	}
+
+	// Asked again before each request: the answer to the previous one can be the refusal that forbids this one.
+	for _, c := range m.certificates() {
+		if m.untilRenewalInfo(c) <= 0 && !m.refreshRenewalInfo(ctx, c) {
+			return 0
+		}
+	}
+
+	// Orders are strictly sequential: both certificates are validated at the same record name and share the authority's budget of failed validations. Of two that are ready, the one whose last attempt is older goes first.
+	var (
+		next   *certificateState
+		reason string
+	)
+	for _, c := range m.certificates() {
+		if wait, why := m.untilOrder(c); wait <= 0 && (next == nil || c.lastAttempt.Before(next.lastAttempt)) {
+			next, reason = c, why
+		}
+	}
+	if next != nil {
+		m.order(ctx, next, reason)
+		// The other certificate may be ready.
+		return 0
+	}
+
+	wait := maximumWait
+	for _, c := range m.certificates() {
+		untilOrder, _ := m.untilOrder(c)
+		wait = min(wait, m.untilSave(c), m.untilRenewalInfo(c), untilOrder)
+	}
+	return wait
+}
+
+// untilSave is how long until the certificate c publishes is to be stored again.
+func (m *Manager) untilSave(c *certificateState) time.Duration {
+	if c.saveRetryAt.IsZero() {
+		return never
+	}
+	return time.Until(c.saveRetryAt)
+}
+
+// untilRenewalInfo is how long until the authority is to be asked for the renewal information of c.
+func (m *Manager) untilRenewalInfo(c *certificateState) time.Duration {
+	if c.published.Load() == nil {
+		return never
+	}
+	return max(time.Until(c.infoCheckAt), time.Until(m.ca.waitUntil()))
+}
+
+// untilOrder is how long until c is to be ordered, and the reason for that order. Our own pause and the authority's hold back every order, whatever its reason.
+func (m *Manager) untilOrder(c *certificateState) (time.Duration, string) {
+	wait, reason := m.untilRenewal(c)
+	return max(wait, time.Until(m.pauseUntil), time.Until(m.ca.waitUntil())), reason
+}
+
+// untilRenewal is how long until c needs a new certificate, and why it does.
+func (m *Manager) untilRenewal(c *certificateState) (time.Duration, string) {
+	published := c.published.Load()
+	switch {
+	case published == nil:
+		return 0, "missing"
+	case c.requested:
+		return 0, "requested"
+	}
+	deadline, reason := renewalDeadline(published.TLS.Leaf), "lifetime"
 	if c.renewal != nil && c.renewal.renewAt.Before(deadline) {
 		deadline, reason = c.renewal.renewAt, "renewal information"
 	}
@@ -242,74 +315,7 @@ func (m *Manager) automaticRenewal(c *certificateState) (due bool, reason string
 	if !c.issuedAt.IsZero() {
 		untilReleased = time.Until(c.issuedAt.Add(minimumRenewalInterval))
 	}
-	if untilDeadline <= 0 && untilReleased <= 0 {
-		return true, reason, 0
-	}
-	return false, "", max(untilDeadline, untilReleased)
-}
-
-// pass does what can be done now and returns how long to wait before the next pass.
-func (m *Manager) pass(ctx context.Context) time.Duration {
-	for _, c := range m.certificates() {
-		if !c.saveRetryAt.IsZero() && !time.Now().Before(c.saveRetryAt) {
-			m.save(c)
-		}
-	}
-
-	for _, c := range m.certificates() {
-		if !m.refreshRenewalInfo(ctx, c) {
-			return 0
-		}
-	}
-
-	var (
-		due     [2]bool
-		reasons [2]string
-		waits   [2]time.Duration
-	)
-	anyDue := false
-	for i, c := range m.certificates() {
-		switch {
-		case c.published.Load() == nil:
-			due[i], reasons[i] = true, "missing"
-		case c.requested:
-			due[i], reasons[i] = true, "requested"
-		default:
-			due[i], reasons[i], waits[i] = m.automaticRenewal(c)
-		}
-		anyDue = anyDue || due[i]
-	}
-
-	// Orders are strictly sequential: both certificates are validated at the same record name and share the authority's budget of failed validations.
-	if anyDue && !time.Now().Before(m.pauseUntil) && !time.Now().Before(m.ca.waitUntil()) {
-		chosen := -1
-		for i, c := range m.certificates() {
-			if due[i] && (chosen < 0 || c.lastAttempt.Before(m.certificates()[chosen].lastAttempt)) {
-				chosen = i
-			}
-		}
-		m.order(ctx, m.certificates()[chosen], reasons[chosen])
-		// The other certificate may be due.
-		return 0
-	}
-
-	wait := maximumWait
-	if anyDue {
-		wait = min(wait, time.Until(later(m.pauseUntil, m.ca.waitUntil())))
-	}
-	for i, c := range m.certificates() {
-		if !c.saveRetryAt.IsZero() {
-			wait = min(wait, time.Until(c.saveRetryAt))
-		}
-		if c.published.Load() == nil {
-			continue
-		}
-		wait = min(wait, time.Until(later(c.infoCheckAt, m.ca.waitUntil())))
-		if !due[i] {
-			wait = min(wait, waits[i])
-		}
-	}
-	return wait
+	return max(untilDeadline, untilReleased), reason
 }
 
 func later(a, b time.Time) time.Time {
@@ -332,16 +338,9 @@ func (m *Manager) save(c *certificateState) {
 	m.logger.Info().Str("certificate", c.id).Str("path", m.store.certificatePath(c.id)).Msg("Stored certificate")
 }
 
-// refreshRenewalInfo asks the authority for c's renewal information when it is time, and reports false when ctx was cancelled during the request. Renewal information is advisory: a failure keeps what was known.
+// refreshRenewalInfo asks the authority for the renewal information of c, which must be published, and reports false when ctx was cancelled during the request. Renewal information is advisory: a failure keeps what was known.
 func (m *Manager) refreshRenewalInfo(ctx context.Context, c *certificateState) bool {
 	published := c.published.Load()
-	if published == nil || time.Now().Before(c.infoCheckAt) {
-		return true
-	}
-	// Looked at before each request: the answer to the previous one can be the refusal that forbids this one.
-	if time.Now().Before(m.ca.waitUntil()) {
-		return true
-	}
 	var (
 		info renewalInfo
 		ok   bool
