@@ -108,17 +108,20 @@ func (xip *Xip) Serve(ctx context.Context, conn net.PacketConn, listener net.Lis
 		t.start()
 	}
 	// Shutdown refuses a server that has not started, so the context is only watched once both read loops run.
-	var startErr error
+	var (
+		running  []*transport
+		startErr error
+	)
 	for _, t := range transports {
 		select {
 		case <-t.started:
-		case err := <-t.served:
-			t.ended = true
-			startErr = errors.Join(startErr, t.failure(err))
+			running = append(running, t)
+		case <-t.done:
+			startErr = errors.Join(startErr, t.failure(t.err))
 		}
 	}
 	if startErr != nil {
-		return errors.Join(startErr, xip.shutdown(ctx, transports))
+		return errors.Join(startErr, xip.shutdown(ctx, running))
 	}
 	for _, t := range transports {
 		xip.logger.Info().Str("dns_address", t.address.String()).Str("transport", t.name).Msg("Starting up DNS server")
@@ -127,12 +130,10 @@ func (xip *Xip) Serve(ctx context.Context, conn net.PacketConn, listener net.Lis
 	var cause error
 	select {
 	case <-ctx.Done():
-	case err := <-udp.served:
-		udp.ended = true
-		cause = udp.stoppedByItself(err)
-	case err := <-tcp.served:
-		tcp.ended = true
-		cause = tcp.stoppedByItself(err)
+	case <-udp.done:
+		cause = udp.stoppedByItself(udp.err)
+	case <-tcp.done:
+		cause = tcp.stoppedByItself(tcp.err)
 	case err := <-capped.failed:
 		cause = tcp.failure(err)
 	}
@@ -150,16 +151,28 @@ type transport struct {
 	address net.Addr
 	server  *dns.Server
 	started chan struct{}
-	served  chan error
-	// ended is set once the result of served has been received.
-	ended bool
+	// done is closed when the read loop has returned; err is what it returned and may be read once done is closed.
+	done chan struct{}
+	err  error
 }
 
 func (t *transport) start() {
 	t.started = make(chan struct{})
-	t.served = make(chan error, 1)
+	t.done = make(chan struct{})
 	t.server.NotifyStartedFunc = func() { close(t.started) }
-	go func() { t.served <- t.server.ActivateAndServe() }()
+	go func() {
+		t.err = t.server.ActivateAndServe()
+		close(t.done)
+	}()
+}
+
+func (t *transport) stopped() bool {
+	select {
+	case <-t.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (t *transport) failure(err error) error {
@@ -173,13 +186,13 @@ func (t *transport) stoppedByItself(err error) error {
 	return t.failure(err)
 }
 
-// shutdown stops every transport whose read loop has not ended, waits for the loops to return and joins the errors they return.
+// shutdown stops every transport whose read loop has not returned, waits for all the loops and joins the errors they returned.
 func (xip *Xip) shutdown(ctx context.Context, transports []*transport) error {
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
 	for _, t := range transports {
-		if t.ended {
+		if t.stopped() {
 			continue
 		}
 		wg.Go(func() {
@@ -193,13 +206,10 @@ func (xip *Xip) shutdown(ctx context.Context, transports []*transport) error {
 	// Waiting for the loops keeps the promise that no handler runs after Serve returns. Every network read and write a handler can block on is bounded by now: ShutdownContext has closed the UDP socket, which ends a handler blocked on its reply, every TCP connection has a read deadline in the past, and every TCP write has a deadline of its own. The wait itself has no timeout, since a handler can still be busy writing a log line; it only happens during a shutdown, which the supervisor's kill timeout or a second signal ends if it hangs.
 	var errs []error
 	for _, t := range transports {
-		if t.ended {
-			continue
+		<-t.done
+		if t.err != nil {
+			errs = append(errs, t.failure(t.err))
 		}
-		if err := <-t.served; err != nil {
-			errs = append(errs, t.failure(err))
-		}
-		t.ended = true
 	}
 	return errors.Join(errs...)
 }

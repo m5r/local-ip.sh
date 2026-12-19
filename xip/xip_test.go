@@ -199,6 +199,36 @@ func TestServeReportsReadLoopError(t *testing.T) {
 	}
 }
 
+func TestServeStopsTheOtherTransportWhenOneFailsToStart(t *testing.T) {
+	xip := newServeTestXip(t, "serve-start.test")
+	conn, listener := listenTestTransports(t)
+	address := listener.Addr().String()
+	// The library sets the socket's options before it starts reading, which fails on a closed socket: the UDP server never starts, while the TCP one does.
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	served := make(chan error, 1)
+	go func() { served <- xip.Serve(t.Context(), conn, listener) }()
+
+	select {
+	case err := <-served:
+		if err == nil || strings.Count(err.Error(), "over UDP") != 1 || strings.Contains(err.Error(), "over TCP") {
+			t.Fatalf("Serve returned %v after its UDP server failed to start, want one error naming UDP and none naming TCP", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not return within 10 seconds of its UDP server failing to start")
+	}
+
+	relistened, err := net.Listen("tcp", address)
+	if err != nil {
+		t.Fatalf("listening on %s over TCP again after Serve returned: %v", address, err)
+	}
+	if err := relistened.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestNewXipValidation(t *testing.T) {
 	zone := withTestZone(t, "")
 	tests := []struct {
