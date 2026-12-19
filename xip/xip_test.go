@@ -199,7 +199,7 @@ func TestServeReportsReadLoopError(t *testing.T) {
 	}
 }
 
-func TestServeStopsTheOtherTransportWhenOneFailsToStart(t *testing.T) {
+func TestServeReturnsOneErrorWhenAServerFailsToStart(t *testing.T) {
 	xip := newServeTestXip(t, "serve-start.test")
 	conn, listener := listenTestTransports(t)
 	address := listener.Addr().String()

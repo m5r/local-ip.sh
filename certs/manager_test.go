@@ -759,6 +759,56 @@ func TestFailingCertificateDoesNotStarveTheOther(t *testing.T) {
 	})
 }
 
+func TestCertificateDueDuringAPauseWaitsForItsEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stateDir := t.TempDir()
+		// The wildcard reaches its renewal deadline after 100 seconds, inside the pause that the failed order of the site starts.
+		stored := makeCertificate(t, wildcardNames, time.Now().Add(100*time.Second-renewalAge), validity)
+		storeCertificate(t, stateDir, "wildcard", stored)
+		fake := newFakeAuthority()
+		fake.onIssue = func(_ context.Context, call issueCall) error {
+			if call.id == "site" {
+				return errors.New("validation failed")
+			}
+			return nil
+		}
+		h := newHarness(t, stateDir, fake)
+		// Without these the orders and the passes below would be the same for a wildcard that was missing or due from the start.
+		if loaded := h.m.Wildcard(); loaded == nil || !sameLeaf(loaded.TLS.Leaf, stored.TLS.Leaf) {
+			t.Fatal("the stored wildcard was not loaded")
+		}
+		if deadline := renewalDeadline(stored.TLS.Leaf); !deadline.Equal(fake.start.Add(100 * time.Second)) {
+			t.Fatalf("the wildcard's renewal deadline is %v after the start, want 100s", deadline.Sub(fake.start))
+		}
+		var (
+			mu     sync.Mutex
+			passes []time.Duration
+		)
+		h.run(func(ctx context.Context) time.Duration {
+			mu.Lock()
+			passes = append(passes, time.Since(fake.start))
+			mu.Unlock()
+			return h.m.pass(ctx)
+		})
+
+		h.at(600)
+		var orders []string
+		for _, call := range fake.calls() {
+			orders = append(orders, call.id+"@"+secondsOf(call.at))
+		}
+		// When the pause ends both are ready, and the wildcard has never been attempted.
+		if want := []string{"site@0", "wildcard@300", "site@301"}; !slices.Equal(orders, want) {
+			t.Errorf("orders = %v, want %v", orders, want)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		// A pass follows each order, because the other certificate may be ready. There is none at 100: the loop does not wake for a certificate it could not order, and it wakes the moment the pause ends.
+		if want := []time.Duration{0, time.Second, 300 * time.Second, 301 * time.Second, 302 * time.Second}; !slices.Equal(passes, want) {
+			t.Errorf("passes at %v, want %v", passes, want)
+		}
+	})
+}
+
 func TestRenewNow(t *testing.T) {
 	t.Run("during a pause", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {

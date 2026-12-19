@@ -250,26 +250,28 @@ func (m *Manager) pass(ctx context.Context) time.Duration {
 		}
 	}
 
-	// Orders are strictly sequential: both certificates are validated at the same record name and share the authority's budget of failed validations. Of two that are ready, the one whose last attempt is older goes first.
+	// Orders are strictly sequential: both certificates are validated at the same record name and share the authority's budget of failed validations. Of two that need a new certificate, the one whose last attempt is older goes first. What holds every order back is looked at once, after both were judged: looked at for each, a pause that ends between the two looks would let the second certificate pass the first.
 	var (
 		next   *certificateState
 		reason string
 	)
 	for _, c := range m.certificates() {
-		if wait, why := m.untilOrder(c); wait <= 0 && (next == nil || c.lastAttempt.Before(next.lastAttempt)) {
+		if wait, why := m.untilRenewal(c); wait <= 0 && (next == nil || c.lastAttempt.Before(next.lastAttempt)) {
 			next, reason = c, why
 		}
 	}
-	if next != nil {
+	if next != nil && m.untilOrders() <= 0 {
 		m.order(ctx, next, reason)
-		// The other certificate may be ready.
+		// The other certificate may need one too.
 		return 0
 	}
 
+	// A certificate is ordered once it needs a new one and orders are no longer held back, so the loop wakes for it at the later of the two.
 	wait := maximumWait
+	held := m.untilOrders()
 	for _, c := range m.certificates() {
-		untilOrder, _ := m.untilOrder(c)
-		wait = min(wait, m.untilSave(c), m.untilRenewalInfo(c), untilOrder)
+		untilRenewal, _ := m.untilRenewal(c)
+		wait = min(wait, m.untilSave(c), m.untilRenewalInfo(c), max(untilRenewal, held))
 	}
 	return wait
 }
@@ -290,10 +292,9 @@ func (m *Manager) untilRenewalInfo(c *certificateState) time.Duration {
 	return max(time.Until(c.infoCheckAt), time.Until(m.ca.waitUntil()))
 }
 
-// untilOrder is how long until c is to be ordered, and the reason for that order. Our own pause and the authority's hold back every order, whatever its reason.
-func (m *Manager) untilOrder(c *certificateState) (time.Duration, string) {
-	wait, reason := m.untilRenewal(c)
-	return max(wait, time.Until(m.pauseUntil), time.Until(m.ca.waitUntil())), reason
+// untilOrders is how long every order is held back, whatever its reason, by our own pause and by the authority.
+func (m *Manager) untilOrders() time.Duration {
+	return max(time.Until(m.pauseUntil), time.Until(m.ca.waitUntil()))
 }
 
 // untilRenewal is how long until c needs a new certificate, and why it does.
