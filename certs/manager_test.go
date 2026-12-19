@@ -1064,10 +1064,19 @@ func TestNewerCertificateIsNeverOverwrittenByAnOlderOne(t *testing.T) {
 		if newer == older {
 			t.Fatal("the second requested renewal did not publish a new certificate")
 		}
+		// The replacements are stored when they are issued, not by the retries that the failed saves left for seconds 70 and 71.
+		assertStored(t, stateDir, "site", siteNames, newer)
+		assertStored(t, stateDir, "wildcard", wildcardNames, h.m.Wildcard())
 
 		h.at(30 + 10*60)
 		assertStored(t, stateDir, "site", siteNames, newer)
 		assertStored(t, stateDir, "wildcard", wildcardNames, h.m.Wildcard())
+		// Those retries ended when the replacements were stored: nothing was written again.
+		for _, id := range []string{"site", "wildcard"} {
+			if stored := h.logs.find("info", "Stored certificate", map[string]any{"certificate": id}); len(stored) != 1 {
+				t.Errorf("%s was stored %d times, want once", id, len(stored))
+			}
+		}
 	})
 }
 
