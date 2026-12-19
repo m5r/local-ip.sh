@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -199,33 +202,90 @@ func TestServeReportsReadLoopError(t *testing.T) {
 	}
 }
 
-func TestServeReturnsOneErrorWhenAServerFailsToStart(t *testing.T) {
+// heldListener keeps a failed Accept from returning until letGo is called: the read loop that called it cannot end before that. It also records that it was closed.
+type heldListener struct {
+	net.Listener
+	failed   chan struct{}
+	release  chan struct{}
+	failOnce sync.Once
+	goOnce   sync.Once
+	closed   atomic.Bool
+}
+
+func newHeldListener(listener net.Listener) *heldListener {
+	return &heldListener{Listener: listener, failed: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (l *heldListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		l.failOnce.Do(func() { close(l.failed) })
+		<-l.release
+	}
+	return conn, err
+}
+
+func (l *heldListener) Close() error {
+	l.closed.Store(true)
+	return l.Listener.Close()
+}
+
+func (l *heldListener) letGo() {
+	l.goOnce.Do(func() { close(l.release) })
+}
+
+func TestServeWaitsForTheOtherReadLoopWhenAServerFailsToStart(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		t.Skip("the library sets no socket options on this system, so a closed socket does not keep its UDP server from starting")
+	}
 	xip := newServeTestXip(t, "serve-start.test")
 	conn, listener := listenTestTransports(t)
-	address := listener.Addr().String()
 	// The library sets the socket's options before it starts reading, which fails on a closed socket: the UDP server never starts, while the TCP one does.
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
+	held := newHeldListener(listener)
+	// A Serve that waits for the read loop without closing the listener would otherwise stay in Accept after the test has failed.
+	t.Cleanup(func() {
+		listener.Close()
+		held.letGo()
+	})
 
 	served := make(chan error, 1)
-	go func() { served <- xip.Serve(t.Context(), conn, listener) }()
+	go func() { served <- xip.Serve(t.Context(), conn, held) }()
 
+	var err error
 	select {
-	case err := <-served:
-		if err == nil || strings.Count(err.Error(), "over UDP") != 1 || strings.Contains(err.Error(), "over TCP") {
-			t.Fatalf("Serve returned %v after its UDP server failed to start, want one error naming UDP and none naming TCP", err)
+	case <-held.failed:
+		// The TCP read loop is in Accept and cannot end. Longer than shutdownTimeout, so that it is Serve that waits for the loop and not only the library's bounded shutdown.
+		select {
+		case err := <-served:
+			t.Fatalf("Serve returned %v while its TCP read loop had not ended", err)
+		case <-time.After(shutdownTimeout + 500*time.Millisecond):
+		}
+		held.letGo()
+		select {
+		case err = <-served:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Serve did not return within 10 seconds of its TCP read loop ending")
+		}
+	case err = <-served:
+		// Serve can stop the TCP server before its read loop reaches Accept, and the loop then ends without calling it: there is nothing to hold, and this run shows less than the other branch. A loop that Serve did not stop is still there and fails in Accept once Serve has closed the listener, which it is given 100 milliseconds to do.
+		select {
+		case <-held.failed:
+			t.Fatalf("Serve returned %v while its TCP read loop had not ended", err)
+		case <-time.After(100 * time.Millisecond):
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Serve did not return within 10 seconds of its UDP server failing to start")
 	}
-
-	relistened, err := net.Listen("tcp", address)
-	if err != nil {
-		t.Fatalf("listening on %s over TCP again after Serve returned: %v", address, err)
+	if err == nil || strings.Count(err.Error(), "over UDP") != 1 || strings.Contains(err.Error(), "over TCP") {
+		t.Fatalf("Serve returned %v after its UDP server failed to start, want one error naming UDP and none naming TCP", err)
 	}
-	if err := relistened.Close(); err != nil {
-		t.Error(err)
+
+	// Listening on the address again would show the same, but the port has been free for another process to take since the shutdown.
+	if !held.closed.Load() {
+		t.Error("Serve returned without closing its TCP listener")
 	}
 }
 
