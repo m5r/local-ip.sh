@@ -57,8 +57,8 @@ type certificateState struct {
 	withoutReplaces bool
 	renewal         *renewalInfo
 	infoCheckAt     time.Time
-	unsaved         bool
-	saveRetryAt     time.Time
+	// saveRetryAt is when to try again to store the published certificate, and the zero time when no save is pending.
+	saveRetryAt time.Time
 }
 
 // NewManager checks cfg and loads the stored certificates. It never contacts the authority, and a state directory that cannot be read is a warning, not an error.
@@ -251,8 +251,8 @@ func (m *Manager) automaticRenewal(c *certificateState) (due bool, reason string
 // pass does what can be done now and returns how long to wait before the next pass.
 func (m *Manager) pass(ctx context.Context) time.Duration {
 	for _, c := range m.certificates() {
-		if c.unsaved && !time.Now().Before(c.saveRetryAt) {
-			m.retrySave(c)
+		if !c.saveRetryAt.IsZero() && !time.Now().Before(c.saveRetryAt) {
+			m.save(c)
 		}
 	}
 
@@ -298,7 +298,7 @@ func (m *Manager) pass(ctx context.Context) time.Duration {
 		wait = min(wait, time.Until(later(m.pauseUntil, m.ca.waitUntil())))
 	}
 	for i, c := range m.certificates() {
-		if c.unsaved {
+		if !c.saveRetryAt.IsZero() {
 			wait = min(wait, time.Until(c.saveRetryAt))
 		}
 		if c.published.Load() == nil {
@@ -319,7 +319,8 @@ func later(a, b time.Time) time.Time {
 	return b
 }
 
-func (m *Manager) retrySave(c *certificateState) {
+// save stores the certificate c publishes now, which must exist. It is the only writer of saveRetryAt and always writes what is published, so an older certificate can never be written over a newer one and a retry left by the previous certificate ends with the first save of the next that succeeds.
+func (m *Manager) save(c *certificateState) {
 	published := c.published.Load()
 	err := m.guard("storing certificate "+c.id, func() error { return m.store.saveCertificate(c.id, published) })
 	if err != nil {
@@ -327,7 +328,7 @@ func (m *Manager) retrySave(c *certificateState) {
 		m.logger.Error().Str("certificate", c.id).Err(err).Time("retry_at", c.saveRetryAt).Msg("Could not store certificate, serving it from memory")
 		return
 	}
-	c.unsaved = false
+	c.saveRetryAt = time.Time{}
 	m.logger.Info().Str("certificate", c.id).Str("path", m.store.certificatePath(c.id)).Msg("Stored certificate")
 }
 
@@ -413,15 +414,7 @@ func (m *Manager) order(ctx context.Context, c *certificateState, reason string)
 	}
 
 	c.published.Store(issued)
-	// The flag always describes the certificate published now, so an older certificate can never be written over a newer one.
-	c.unsaved = false
-	if err := m.guard("storing certificate "+c.id, func() error { return m.store.saveCertificate(c.id, issued) }); err != nil {
-		c.unsaved = true
-		c.saveRetryAt = time.Now().Add(saveRetryInterval)
-		m.logger.Error().Str("certificate", c.id).Err(err).Time("retry_at", c.saveRetryAt).Msg("Could not store certificate, serving it from memory")
-	} else {
-		m.logger.Info().Str("certificate", c.id).Str("path", m.store.certificatePath(c.id)).Msg("Stored certificate")
-	}
+	m.save(c)
 	c.issuedAt = returned
 	m.failures = 0
 	m.pauseUntil = time.Time{}
