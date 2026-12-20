@@ -136,6 +136,7 @@ func (s *Server) Run(ctx context.Context, httpListener, httpsListener net.Listen
 	httpsListener = netutil.LimitListener(httpsListener, s.maxConnections)
 
 	httpServer := s.newHTTPServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Plain HTTP serves the site only until there is a first certificate. An expired one still counts: the redirect stays while renewals fail, and the site does not come back over plain HTTP (decided on 2026-12-19).
 		if s.certificates.SiteCertificate() == nil {
 			s.site.ServeHTTP(w, r)
 			return
